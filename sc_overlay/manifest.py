@@ -20,6 +20,8 @@ _INDEX = r"[\[\](){}|\dLIliJj]"    # how OCR sees "[1]"
 _PASSENGER = re.compile(
     rf"(?:PASSENGER{_INDEX}{{3,4}}\s*[:;.]?|\b[A-Z]*[GB]?ER{_INDEX}{{2,5}}\s*[:;])\s*(.+)")
 _DECIMAL = re.compile(r"([\dOSGILB]{2,})[.,][\dOSGILB]")
+# Signatures have one decimal. "100.00%" also turns up in that row, and is not one.
+_SIGNATURE = re.compile(r"([\dOSGILB]{2,})[.,][\dOSGILB](?![\dOSGILB%])")
 _LOOKS_LIKE_LETTER = str.maketrans("45680", "ASGBO")
 _LOOKS_LIKE_DIGIT = str.maketrans("OSGILB", "056118")
 _INFO_LABELS = ("OWNER", "SIGNATURE", "MASS", "MODE", "FACTION")
@@ -154,7 +156,7 @@ def parse_ship(rows: list[str]) -> ShipInfo | None:
     signature_text = found.get("SIGNATURE", "")
     # The game sometimes leaves a part's name in this row; then it is no signature.
     signature = () if re.search(r"[A-Z]{5,}|/", signature_text) else tuple(
-        _number(n) for n in _DECIMAL.findall(signature_text))[:3]
+        _number(n) for n in _SIGNATURE.findall(signature_text))[:3]
     mass = _DECIMAL.search(found.get("MASS", "").replace(" ", ""))
     # A letter O between digits is a zero, as in ELIZABETH2O20.
     owner = re.sub(r"(?<=\d)O(?=\d)", "0", found.get("OWNER", "").strip())
@@ -203,10 +205,13 @@ def _read_headings(headings: list[str]) -> tuple[str, str, str]:
         if len(lines) < 2:
             return (lines[0] if lines else ""), "", ""
         return lines[1], lines[0], ""
+    after = headings[end] if end < len(headings) else ""
     role = headings[start - 1] if start else ""
+    if not role and _clean_role(after) in _ROLES:       # only the title was readable
+        return name, _clean_role(after), ""
     if role and fuzz.partial_ratio(fold(role), fold(name)) >= 80:
         role = ""                               # that was the scrolling title
-    return name, _clean_role(role), _known(headings[end]) if end < len(headings) else ""
+    return name, _clean_role(role), _known(after)
 
 
 def _clean_role(role: str) -> str:

@@ -41,6 +41,10 @@ class Screen:
     width: int
     height: int
 
+    def near(self, other: "Screen", distance: float) -> bool:
+        return (abs(self.left - other.left) <= distance and abs(self.top - other.top) <= distance
+                and abs(self.width - other.width) <= 0.1 * other.width)
+
     def steadied(self, width: int) -> "Screen":
         """The same screen at a width measured before, if nearly equal. Without
         this, a pixel of difference looks like changed text."""
@@ -70,23 +74,41 @@ class Screen:
         clean = np.where(mask[..., None] > 0, bgr, np.uint8(_BACKGROUND))
         x, y, w, h = cv2.boundingRect(corners)
         cut = clean[max(0, y):max(0, y + h), max(0, x):max(0, x + w)]
-        return cut if cut.shape[0] > 40 and cut.shape[1] > 80 else None
+        if cut.shape[0] <= 40 or cut.shape[1] <= 80:
+            return None
+        # The screen and its buttons are blue, and all text is cyan or pink.
+        # Without blue, the text stands out, even when LAMP tints everything.
+        cut = cut.copy()
+        cut[:, :, 0] = 0
+        return cut
 
 
-def find_screens(bgr: np.ndarray, monitor_height: int) -> list[Screen]:
+# Ways to pick out the dark blue, tried in turn: highest blue, highest green,
+# how much bluer than green, and the size of clean-up. The first suits normal
+# light. With light amplification (LAMP) on, the whole cockpit turns blue, and
+# the others cut the screen loose from the frame around it.
+VARIANTS = ((175, 60, 30, 0), (175, 60, 30, 15), (215, 100, 45, 15), (175, 60, 30, 25))
+
+
+def find_screens(bgr: np.ndarray, monitor_height: int, variant: int = 0) -> list[Screen]:
     """All MFD screens in the picture, from left to right."""
+    max_blue, max_green, bluer, cut = VARIANTS[variant]
     small = cv2.resize(bgr, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
     blue, green, red = (small[:, :, i].astype(np.int16) for i in range(3))
-    dark_blue = ((blue > 35) & (blue < 175) & (green < 60) & (red < 75)
-                 & (blue - green > 30) & (blue - red > 25)).astype(np.uint8)
-    dark_blue = cv2.morphologyEx(dark_blue, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    dark_blue = cv2.morphologyEx(dark_blue, cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8))
-    count, _, stats, _ = cv2.connectedComponentsWithStats(dark_blue)
+    mask = ((blue > 35) & (blue < max_blue) & (green < max_green) & (red < 75)
+            & (blue - green > bluer) & (blue - red > 25)).astype(np.uint8)
+    # Close the holes left by text, and cut off thin strips of cockpit frame.
+    steps = (((cv2.MORPH_CLOSE, 9), (cv2.MORPH_OPEN, cut)) if cut
+             else ((cv2.MORPH_OPEN, 3), (cv2.MORPH_CLOSE, 13)))
+    for step, size in steps:
+        mask = cv2.morphologyEx(mask, step, np.ones((size, size), np.uint8))
+    count, _, stats, _ = cv2.connectedComponentsWithStats(mask)
     screens = []
     for i in range(1, count):
         left, top, width, height = (2 * int(v) for v in stats[i][:4])
+        filled = 4 * int(stats[i][4]) / (width * height)
         # Another size or shape: scenery, or a ship with different MFDs.
-        if 0.2 < width / monitor_height < 0.7 and 1.45 < width / height < 1.9:
+        if 0.2 < width / monitor_height < 0.7 and 1.45 < width / height < 2.0 and filled > 0.45:
             # The bright tabs can hide the top edge, so measure up from the bottom.
             full = round(width * _SHAPE)
             screens.append(Screen(left, top + height - full, width, full))

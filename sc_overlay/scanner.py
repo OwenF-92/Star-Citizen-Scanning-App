@@ -21,7 +21,7 @@ from .config import Config
 from .manifest import Report, ShipInfo, ShipVote, is_parts_tab, parse_people, parse_ship
 from .matcher import CommodityMatcher, Detection, group_rows
 from .ocr import OcrEngine, preprocess
-from .panel import Screen, find_screens, search_area, whole_view
+from .panel import VARIANTS, Screen, find_screens, search_area, whole_view
 
 log = logging.getLogger(__name__)
 
@@ -92,7 +92,11 @@ class Scanner(threading.Thread):
         self._changes = ChangeDetector()
         self._mfd_at: dict | None = None    # where the MFD was last seen
         self._mfd_known = False
-        self._mfd_width = 0
+        self._blind = False                 # no MFD in view
+        self._variant = 0
+        self._failed_searches = 0
+        self._button_checked_at = float("-inf")
+        self._button_seen = False
         self._next_search_at = float("-inf")
         self._ocr: OcrEngine | None = None
         self._start_session()
@@ -179,35 +183,72 @@ class Scanner(threading.Thread):
         if not self._config.track_mfd:
             return np.asarray(screen.grab(dict(box)))[:, :, :3]
         now = time.monotonic()
+        self._blind = True
         if not self._mfd_at and now < self._next_search_at:
             return _NOTHING
         monitor = self._monitor(screen)
         area = search_area(self._mfd_at, monitor) if self._mfd_at else whole_view(monitor)
         wide = np.asarray(screen.grab(area))[:, :, :3]
-        found = self._choose_screen(find_screens(wide, monitor["height"]), wide)
-        if found:
-            found = found.steadied(self._mfd_width)
-            if self._mfd_at and found.width == self._mfd_at["width"]:
-                # The edges are only found to within a pixel or two. Stay put for
-                # such tiny moves, or a still picture would seem to change.
-                left = self._mfd_at["left"] - area["left"]
-                top = self._mfd_at["top"] - area["top"]
-                if abs(found.left - left) <= 4 and abs(found.top - top) <= 4:
-                    found = replace(found, left=left, top=top)
-            text = found.text_area(wide)
-            if text is not None:
-                self._mfd_at = {"left": area["left"] + found.left, "top": area["top"] + found.top,
-                                "width": found.width, "height": found.height}
-                self._mfd_width, self._mfd_known = found.width, True
-                return text
+        if self._mfd_at:
+            last = Screen(self._mfd_at["left"] - area["left"], self._mfd_at["top"] - area["top"],
+                          self._mfd_at["width"], self._mfd_at["height"])
+            found = self._follow(last, wide, monitor["height"], now)
+        else:
+            found = self._search(wide, monitor["height"])
+        text = found.text_area(wide) if found else None
+        if text is not None:
+            self._mfd_at = {"left": area["left"] + found.left, "top": area["top"] + found.top,
+                            "width": found.width, "height": found.height}
+            self._mfd_known, self._blind, self._failed_searches = True, False, 0
+            return text
         if self._mfd_at:                    # lost it: look everywhere, at once
             self._mfd_at = None
             return _NOTHING
-        self._next_search_at = now + (1.5 if self._active else 4.0)
+        # Look less and less often while no MFD shows the SCANNING page.
+        self._failed_searches += 1
+        self._next_search_at = now + min(1.5 * self._failed_searches, 6.0)
         # A box drawn around one MFD is fine to read. A huge one is not.
         if box and not self._mfd_known and box["width"] < 0.6 * monitor["height"]:
+            self._blind = False
             return np.asarray(screen.grab(dict(box)))[:, :, :3]
         return _NOTHING
+
+    def _follow(self, last: Screen, picture: np.ndarray, height: int, now: float) -> Screen | None:
+        """Where the MFD is now, given where it just was."""
+        order = [self._variant] + [v for v in range(len(VARIANTS)) if v != self._variant]
+        for variant in order:
+            for screen in find_screens(picture, height, variant):
+                if not screen.near(last, 0.13 * height):
+                    continue
+                self._variant = variant
+                screen = screen.steadied(last.width)
+                # The edges are only found to within a few pixels. Stay put for
+                # tiny moves, or a still picture would seem to change.
+                return last if screen.near(last, 6) and screen.width == last.width else screen
+        # Glare can hide its edges. If the page button is still there, so is the MFD.
+        if now - self._button_checked_at >= 1.0:
+            self._button_checked_at = now
+            self._button_seen = self._shows_scanning(last, picture)
+        return last if self._button_seen else None
+
+    def _search(self, picture: np.ndarray, height: int) -> Screen | None:
+        """Find the MFD that is on its SCANNING page."""
+        tried: list[Screen] = []
+        for variant in range(len(VARIANTS)):
+            for screen in reversed(find_screens(picture, height, variant)):
+                if any(screen.near(other, 12) for other in tried):
+                    continue
+                tried.append(screen)
+                if self._shows_scanning(screen, picture):
+                    self._variant = variant
+                    return screen
+        return None
+
+    def _shows_scanning(self, screen: Screen, picture: np.ndarray) -> bool:
+        button = screen.page_button(picture)
+        return button is not None and any(
+            fuzz.partial_ratio("SCANNING", line.text.upper()) >= 75 and len(line.text) >= 6
+            for line in self._ocr.read(preprocess(button)))
 
     def _monitor(self, screen) -> dict:
         """The monitor with the capture box, or else the main one."""
@@ -215,17 +256,6 @@ class Scanner(threading.Thread):
         if self._config.capture_region:
             return monitor_for(self._config.capture_region, monitors)
         return next((m for m in monitors if m.get("is_primary")), monitors[0])
-
-    def _choose_screen(self, screens: list[Screen], picture: np.ndarray) -> Screen | None:
-        """The MFD on its SCANNING page. While following one, no need to check."""
-        if self._mfd_at and len(screens) == 1:
-            return screens[0]
-        for candidate in reversed(screens):
-            button = candidate.page_button(picture)
-            if button is not None and any(fuzz.partial_ratio("SCANNING", line.text.upper()) >= 75
-                                          for line in self._ocr.read(preprocess(button))):
-                return candidate
-        return None
 
     def _read(self, frame: np.ndarray):
         image = preprocess(frame, self._config.upscale, self._config.threshold_mode)
@@ -342,7 +372,7 @@ class Scanner(threading.Thread):
             return "Open the CARGO tab to see cargo"
         if self._progress is not None and self._progress < DONE:
             return f"Scanning… {self._progress}%"
-        if self._config.track_mfd and not self._mfd_at and not self._config.capture_region:
+        if self._blind:
             return "Open the SCANNING page on an MFD"
         if self._people:
             return "No cargo listed"

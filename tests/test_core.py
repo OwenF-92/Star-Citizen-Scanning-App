@@ -532,6 +532,13 @@ def test_misread_unknown_is_not_a_faction(text):
     assert parse_ship(["LIGHT FIGHTER", "ANVIL ARROW", text, "MASS: 34536.00"]).faction == ""
 
 
+def test_percentages_are_not_signatures():
+    from sc_overlay.manifest import parse_ship
+    ship = parse_ship(["ARGO RAFT", "MEDIUM FREIGHT", "ARGO RAFT", "UNKNOWN",
+                       "SIGNATURE: 100.00% H 24850.5 4 0.0", "MASS: 619872.00 T"])
+    assert (ship.name, ship.role, ship.signature) == ("ARGO RAFT", "MEDIUM FREIGHT", (24850,))
+
+
 def test_parts_tab():
     from sc_overlay.manifest import is_parts_tab, parse_ship
     rows = ["COOLER: MIL/3/A BLIZZARD", "SHELO:CN/2/D RPEL", "WEAPONGUN: MBA CANNON X2"]
@@ -598,10 +605,32 @@ def test_reads_only_the_scanning_mfd(monkeypatch):
         def grab(self, a):
             return picture[a["top"]:a["top"] + a["height"], a["left"]:a["left"] + a["width"]]
 
-    pages = iter(["SCANNING"])          # the right-hand MFD is asked first
-    s._ocr = type("Ocr", (), {"read": lambda _, im: [OcrLine(next(pages), 0, 0, 20)]})()
+    asked = []                          # the right-hand MFD is asked first
+    s._ocr = type("Ocr", (), {"read": lambda _, im: asked.append(1) or [OcrLine("SCANNING", 0, 0, 20)]})()
     first = s._grab(FakeScreen())
     assert abs(s._mfd_at["left"] - 2052) <= 4 and first.max() < 200
     assert all(np.array_equal(first, s._grab(FakeScreen())) for _ in range(5))  # steady
+    assert len(asked) == 1
+    s._ocr = type("Ocr", (), {"read": lambda _, im: []})()
     picture[:] = 100                    # looking away
     assert s._grab(FakeScreen()).max() == 0
+
+
+def test_mfd_is_kept_when_glare_hides_its_edges():
+    s = scanner_module.Scanner(Config(), MATCHER, lambda *_: None, lambda e: None, lambda t: None)
+    s._ocr = type("Ocr", (), {"read": lambda _, im: [OcrLine("SCANNING", 0, 0, 20)]})()
+    picture = np.full((1440, 3440, 3), (90, 110, 120), np.uint8)
+    outline = np.array([[60, 0], [470, 45], [536, 210], [480, 329], [70, 270], [0, 150]])
+    cv2.fillPoly(picture, [outline + (2052, 907)], (60, 12, 16))
+
+    class FakeScreen:
+        monitors = [None, {"left": 0, "top": 0, "width": 3440, "height": 1440}]
+
+        def grab(self, a):
+            return picture[a["top"]:a["top"] + a["height"], a["left"]:a["left"] + a["width"]]
+
+    s._grab(FakeScreen())
+    place = dict(s._mfd_at)
+    picture[:] = (255, 200, 0)
+    s._grab(FakeScreen())
+    assert s._mfd_at == place and not s._blind

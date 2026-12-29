@@ -43,7 +43,7 @@ py -3.12 -m venv .venv
 2. Open the **SCANNING** page on one of your MFDs.
 3. Scan a ship. The overlay switches on by itself, and `V` turns it off.
 
-There is nothing to calibrate. The app reads two places only: the centre of the HUD, and the MFD that shows the SCANNING page. It finds that MFD by its colour and shape, and follows it when the cockpit sways. It reads nothing while another window is in front of the game.
+There is nothing to calibrate. The app reads two places only: the centre of the HUD, and the MFD that shows the SCANNING page. It finds that MFD by its colour and shape, with or without light amplification (LAMP), and follows it when the cockpit sways. It reads nothing while another window is in front of the game.
 
 **If it can't find the MFD:** some ships may have MFDs with another colour or shape. For those, press `Ctrl+Shift+C` and drag a box around the dark area of the Scanning MFD only. If the game keeps hold of your mouse, press `Alt+Tab` first and use **Calibrate capture box** in the tray menu. With more than one monitor, a box also tells the app which one the game is on.
 
