@@ -2,7 +2,7 @@
 
 Reads your Scanning MFD with screen capture and local OCR, then shows what a scanned ship is worth in a click-through overlay: its cargo with the best UEX sell price and location, and any passengers. It starts by itself when you enter scan mode.
 
-![The overlay starts in scan mode, then shows the value of the ship's cargo](docs/scan-demo.gif)
+![The overlay starts in scan mode, then shows the value of the ship's cargo](docs/cargo-scan-demo.gif)
 
 **High-value cargo blinks gold, and illegal cargo gets a skull and crossbones:**
 
