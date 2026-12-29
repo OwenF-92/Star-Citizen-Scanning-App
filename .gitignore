@@ -9,3 +9,4 @@ overlay.lock
 debug/
 *.tmp
 *.zip
+terminals_cache.json

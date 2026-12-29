@@ -14,7 +14,8 @@ for %%V in (3.12 3.11 3.10) do (
 )
 if not defined PY (
     echo Python 3.10, 3.11 or 3.12 was not found.
-    echo Install Python 3.12 from https://www.python.org/downloads/ and run this again.
+    echo Run this command, then start run.bat again:
+    echo   winget install -e --id Python.Python.3.12
     pause
     exit /b 1
 )

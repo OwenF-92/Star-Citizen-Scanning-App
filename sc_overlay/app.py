@@ -31,6 +31,7 @@ class App(QObject):
     calibrate_requested = pyqtSignal()
     results_ready = pyqtSignal(int, object)
     error_raised = pyqtSignal(str)
+    auto_switched = pyqtSignal(int, bool)
     snapshot_done = pyqtSignal(str)
     prices_ready = pyqtSignal(object)
     prices_failed = pyqtSignal(str)
@@ -44,12 +45,17 @@ class App(QObject):
         self._book = uex.load_cache()
 
         self.overlay = Overlay(config.overlay_x, config.overlay_y, config.overlay_opacity,
-                               config.show_indicator_when_off, config.locations_shown)
+                               config.show_indicator_when_off, config.locations_shown,
+                               uex.HighValueRule(config.high_value_per_scu, config.high_value_total,
+                                                 frozenset(str(n).casefold()
+                                                           for n in config.always_blink)),
+                               config.overlay_width, config.overlay_font_scale)
         self.overlay.moved.connect(self._save_overlay_position)
         self.calibrator = Calibrator()
         self.calibrator.finished.connect(self._calibrated)
         self.scanner = Scanner(config, self._make_matcher(), self.results_ready.emit,
-                               self.error_raised.emit, self.snapshot_done.emit)
+                               self.error_raised.emit, self.snapshot_done.emit,
+                               self.auto_switched.emit)
         self.hotkeys = HotkeyListener(config.toggle_key, self.toggle_requested.emit,
                                       self.force_off_requested.emit,
                                       self.calibrate_requested.emit, self._toggle_allowed)
@@ -58,6 +64,7 @@ class App(QObject):
         self.force_off_requested.connect(lambda: self.set_scanning(False))
         self.calibrate_requested.connect(self.calibrate)
         self.results_ready.connect(self._show_results)
+        self.auto_switched.connect(self._auto_switch)
         self.error_raised.connect(self.overlay.set_message)
         self.snapshot_done.connect(lambda text: self.tray.showMessage("Cargo overlay", text))
         self.prices_ready.connect(self._prices_loaded)
@@ -83,13 +90,18 @@ class App(QObject):
 
     # -- scanning ----------------------------------------------------------------
     def toggle(self) -> None:
-        self.set_scanning(not self.is_scanning)
+        self.set_scanning(not self.is_scanning, watch=True)
 
-    def set_scanning(self, scanning: bool) -> None:
+    def _auto_switch(self, session: int, scanning: bool) -> None:
+        if session == self._session and scanning != self.is_scanning:
+            log.info("Scanner switched %s by itself", "on" if scanning else "off")
+            self.set_scanning(scanning)
+
+    def set_scanning(self, scanning: bool, watch: bool = False) -> None:
         if scanning and self.calibrator.running:
             return
         self.is_scanning = scanning
-        self._session = self.scanner.set_active(scanning)
+        self._session = self.scanner.set_active(scanning, watch)
         self.overlay.set_message("" if self.config.capture_region else _NEEDS_BOX)
         self.overlay.set_scanning(scanning)
         self._toggle_action.setChecked(scanning)
@@ -111,7 +123,8 @@ class App(QObject):
 
     def _make_matcher(self) -> CommodityMatcher:
         names = list(self._book.commodities) + uex.local_names()
-        return CommodityMatcher(names, self.config.match_threshold, self.config.aliases)
+        return CommodityMatcher(names, self.config.match_threshold, self.config.aliases,
+                                self.config.require_cargo_label)
 
     # -- calibration and overlay position ------------------------------------------
     def calibrate(self) -> None:

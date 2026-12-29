@@ -4,18 +4,21 @@ from __future__ import annotations
 import json
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import requests
 
 from . import __version__
-from .config import CACHE_PATH, COMMODITIES_PATH, write_json
+from .config import CACHE_PATH, COMMODITIES_PATH, TERMINALS_PATH, write_json
 
 log = logging.getLogger(__name__)
 
 _TIMEOUT = (10, 60)
 _KEEP_LOCATIONS = 3
+_TERMINALS_MAX_AGE_S = 24 * 3600
+_TERMINAL_FIELDS = ("id", "name", "star_system_name", "is_available_live")
 
 
 @dataclass(frozen=True)
@@ -54,6 +57,22 @@ class PriceBook:
         return (time.time() - self.fetched_at) / 60
 
 
+@dataclass(frozen=True)
+class HighValueRule:
+    """Decides which cargo is worth blinking for."""
+    per_scu: float = 10_000
+    total: float = 100_000
+    always: frozenset[str] = frozenset()    # names in lower case
+
+    def matches(self, commodity: Commodity, scu: float | None) -> bool:
+        if commodity.name.casefold() in self.always:
+            return True
+        if not commodity.offers:
+            return False
+        price = commodity.offers[0].price
+        return price >= self.per_scu or price * (scu or 0) >= self.total
+
+
 def local_names(path: Path = COMMODITIES_PATH) -> list[str]:
     try:
         return [str(n) for n in json.loads(path.read_text(encoding="utf-8"))]
@@ -83,33 +102,60 @@ def save_cache(book: PriceBook, path: Path = CACHE_PATH) -> None:
                       "commodities": [asdict(c) for c in book.commodities.values()]})
 
 
-def fetch(base_urls: list[str], star_systems: list[str] | None = None) -> PriceBook:
-    """Download all prices in three requests. Tries each host in turn."""
+def fetch(base_urls: list[str], star_systems: list[str] | None = None,
+          terminals_path: Path = TERMINALS_PATH) -> PriceBook:
+    """Download all prices. Tries each host in turn."""
     error: Exception | None = None
     for base in base_urls:
+        started = time.monotonic()
         try:
-            with requests.Session() as session:
-                session.headers["User-Agent"] = f"sc-cargo-overlay/{__version__}"
-                # commodities_prices needs a filter per call; the _all version
-                # returns every commodity at every terminal in one request.
-                prices = _get(session, base, "commodities_prices_all")
-                commodities = _get(session, base, "commodities")
-                try:
-                    terminals = _get(session, base, "terminals")
-                except (requests.RequestException, ValueError) as exc:
-                    if star_systems:
-                        raise   # the filter cannot work without terminal data
-                    log.warning("No terminal details (%s); star systems not shown", exc)
-                    terminals = []
-            return build_book(prices, commodities, terminals, star_systems)
+            book = _fetch_from(base, star_systems, terminals_path)
+            log.info("Prices downloaded from %s in %.1f s", base, time.monotonic() - started)
+            return book
         except (requests.RequestException, ValueError) as exc:
-            log.warning("UEX request to %s failed: %s", base, exc)
+            log.warning("UEX request to %s failed after %.1f s: %s",
+                        base, time.monotonic() - started, exc)
             error = exc
     raise RuntimeError(f"UEX API unavailable: {error}")
 
 
-def _get(session: requests.Session, base: str, resource: str) -> list[dict]:
-    response = session.get(f"{base.rstrip('/')}/{resource}", timeout=_TIMEOUT)
+def _fetch_from(base: str, star_systems: list[str] | None, terminals_path: Path) -> PriceBook:
+    saved, fresh = _load_terminals(terminals_path)
+    with ThreadPoolExecutor(max_workers=3) as pool:     # all requests at the same time
+        # commodities_prices needs a filter per call; the _all version returns
+        # every commodity at every terminal in one request.
+        prices = pool.submit(_get, base, "commodities_prices_all")
+        commodities = pool.submit(_get, base, "commodities")
+        terminals = None if fresh else pool.submit(_get, base, "terminals")
+
+    if terminals:
+        try:
+            saved = [{k: t.get(k) for k in _TERMINAL_FIELDS} for t in terminals.result()]
+            write_json(terminals_path, {"fetched_at": time.time(), "terminals": saved})
+        except (requests.RequestException, ValueError, OSError) as exc:
+            if star_systems and not saved:
+                raise ValueError(f"no terminal details for the star_systems filter: {exc}")
+            log.warning("Terminal details not updated: %s", exc)
+    return build_book(prices.result(), commodities.result(), saved, star_systems)
+
+
+def _load_terminals(path: Path) -> tuple[list[dict], bool]:
+    """Saved terminals, and whether they are recent. They only change with game
+    patches, but they are almost half of the full download."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        terminals = [dict(t) for t in raw["terminals"]]
+        return terminals, 0 <= time.time() - float(raw["fetched_at"]) < _TERMINALS_MAX_AGE_S
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("Ignoring unreadable terminal cache: %s", exc)
+    return [], False
+
+
+def _get(base: str, resource: str) -> list[dict]:
+    response = requests.get(f"{base.rstrip('/')}/{resource}", timeout=_TIMEOUT,
+                            headers={"User-Agent": f"sc-cargo-overlay/{__version__}"})
     response.raise_for_status()
     body = response.json()
     if not isinstance(body, dict) or body.get("status") != "ok" \

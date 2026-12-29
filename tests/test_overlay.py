@@ -43,3 +43,55 @@ def test_hidden_when_off_if_configured():
     assert not overlay.isVisible()
     overlay.set_scanning(True)
     assert overlay.isVisible()
+
+
+def test_shows_total_for_the_amount():
+    from sc_overlay.overlay import _worth
+    offer = SellOffer(1900, "TDD Area 18")
+    assert _worth(offer, 1) == "1,900 aUEC"
+    assert _worth(offer, 12) == "22,800 aUEC"
+    assert _worth(offer, None) == "1,900 aUEC per SCU"
+    assert _worth(None, 5) == "—"
+
+
+def test_skull_only_on_illegal_cargo():
+    from PyQt6.QtWidgets import QLabel
+    overlay = Overlay(10, 10, 0.8, True, 1)
+    book = PriceBook({"Gold": Commodity("Gold"), "Maze": Commodity("Maze", True)}, 1)
+    overlay.set_scanning(True)
+
+    def skulls(*names):
+        overlay.set_results([Detection(n, 1, 100) for n in names], book)
+        return len([w for w in overlay.findChildren(QLabel, "skull") if not w.isHidden()
+                    and overlay._results_layout.indexOf(w.parentWidget()) >= 0])
+
+    assert skulls("Gold") == 0
+    assert skulls("Gold", "Maze") == 1
+
+
+def test_high_value_rule():
+    from sc_overlay.prices import HighValueRule
+    rule = HighValueRule(always=frozenset({"stims"}))
+
+    def blinks(name, price, scu):
+        offers = (SellOffer(price, "A"),) if price else ()
+        return rule.matches(Commodity(name, False, offers), scu)
+
+    assert blinks("Elespo", 15000, 1) and blinks("Elespo", 15000, None)
+    assert not blinks("Waste", 400, 1) and not blinks("Waste", 400, None)
+    assert blinks("Waste", 400, 300)
+    assert blinks("Stims", 0, 1) and not blinks("SLAM", 0, 50)
+
+
+def test_blink_runs_only_when_needed():
+    overlay = Overlay(10, 10, 0.8, True, 1)
+    book = PriceBook({"Elespo": Commodity("Elespo", False, (SellOffer(15000, "A"),)),
+                      "Waste": Commodity("Waste", False, (SellOffer(400, "A"),))}, 1)
+    overlay.set_scanning(True)
+    overlay.set_results([Detection("Waste", 1, 100)], book)
+    assert not overlay._blink_timer.isActive()
+    overlay.set_results([Detection("Waste", 1, 100), Detection("Elespo", 2, 100)], book)
+    assert overlay._blink_timer.isActive() and len(overlay._blinking) == 1
+    overlay.set_scanning(False)
+    assert not overlay._blink_timer.isActive()
+    overlay._blink()

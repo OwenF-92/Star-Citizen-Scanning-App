@@ -48,15 +48,18 @@ class Scanner(threading.Thread):
     def __init__(self, config: Config, matcher: CommodityMatcher,
                  on_results: Callable[[int, list[Detection]], None],
                  on_error: Callable[[str], None],
-                 on_snapshot: Callable[[str], None]) -> None:
+                 on_snapshot: Callable[[str], None],
+                 on_auto_switch: Callable[[int, bool], None] = lambda session, on: None) -> None:
         super().__init__(name="scanner", daemon=True)
         self.matcher = matcher              # replaced as a whole when names change
         self._config = config
         self._on_results = on_results
         self._on_error = on_error
         self._on_snapshot = on_snapshot
+        self._on_auto_switch = on_auto_switch
         self._session = 0                   # goes up on every start, to drop late results
         self._active = False
+        self._watch_until = float("-inf")   # see set_active
         self._stopping = False
         self._snapshot_dir: Path | None = None
         self._wake = threading.Event()
@@ -66,9 +69,14 @@ class Scanner(threading.Thread):
         self._start_session()
 
     # -- called from the UI thread -------------------------------------------
-    def set_active(self, active: bool) -> int:
+    def set_active(self, active: bool, watch: bool = False) -> int:
+        """Start or stop. With watch=True, keep looking quietly for a short time
+        after stopping, and ask to be switched on if new cargo shows up. That
+        corrects the case where V got out of step with the game's scan mode."""
         if active and not self._active:
             self._session += 1
+        self._watch_until = (time.monotonic() + self._config.watch_after_off_s
+                             if watch and not active else float("-inf"))
         self._active = active
         self._wake.set()
         return self._session
@@ -99,7 +107,8 @@ class Scanner(threading.Thread):
                 if self._snapshot_dir:
                     folder, self._snapshot_dir = self._snapshot_dir, None
                     self._guard(lambda: self._snapshot(screen, folder))
-                if not self._active or not self._config.capture_region:
+                looking = self._active or time.monotonic() < self._watch_until
+                if not looking or not self._config.capture_region:
                     self._wake.wait()       # no polling: uses no CPU while off
                     continue
                 session = self._session
@@ -131,6 +140,9 @@ class Scanner(threading.Thread):
         self._last_read_at = float("-inf")
         self._last_sent: list[Detection] | None = None
         self._unsettled = False
+        self._cargo_seen_at = time.monotonic()
+        self._known: set[str] = set()       # cargo already on the MFD
+        self._empty_reads = 0
 
     def _scan(self, screen, session: int) -> None:
         """Look at the MFD, but run OCR only when there is a reason to."""
@@ -145,13 +157,30 @@ class Scanner(threading.Thread):
             self._last_read = self.matcher.parse(lines)
             self._last_read_at = now
             self._changes.accept(detail)
+            self._empty_reads = 0 if self._last_read else self._empty_reads + 1
 
+        self._auto_switch(session, now)
         results = self._tracker.update(self._last_read, now)
         # A row that was there a moment ago is missing: read again soon.
-        self._unsettled = len(results) > len(self._last_read)
+        self._unsettled = len(results) > len(self._last_read) or self._empty_reads == 1
         if results != self._last_sent and self._active and session == self._session:
             self._last_sent = results
             self._on_results(session, results)
+
+    def _auto_switch(self, session: int, now: float) -> None:
+        """Correct the on/off state from what the MFD actually shows."""
+        names = {det.name for det in self._last_read}
+        if self._active:
+            self._known = names or (self._known if self._empty_reads < 2 else set())
+            if names:
+                self._cargo_seen_at = now
+            elif now - self._cargo_seen_at >= self._config.idle_off_s:
+                self._on_auto_switch(session, False)
+        elif names - self._known:
+            self._known = names
+            self._on_auto_switch(session, True)
+        elif self._empty_reads >= 2:        # two in a row, as one may be a misread
+            self._known = set()
 
     def _snapshot(self, screen, folder: Path) -> None:
         """Save what the OCR sees, for tuning the box and thresholds."""

@@ -1,15 +1,18 @@
 """The transparent, click-through HUD box."""
 from __future__ import annotations
 
-from PyQt6.QtCore import QPoint, QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from .matcher import Detection
-from .prices import PriceBook
+from .prices import HighValueRule, PriceBook, SellOffer
+from .skull import skull_pixmap
 
-WIDTH = 380
-_TEXT, _DIM, _ACCENT = "#e8f1f5", "#93a4af", "#4fd1e8"
+_SKULL_SIZE = 22
+_BLINK_MS = 500     # on for half a second, off for half a second
+_GOLD = "#ffd23f"
+_TEXT, _DIM = "#e8f1f5", "#93a4af"
 _GREEN, _RED, _AMBER = "#58d68d", "#ff6b6b", "#ffc857"
 
 
@@ -21,7 +24,8 @@ class Overlay(QWidget):
     moved = pyqtSignal(int, int)
 
     def __init__(self, x: int, y: int, opacity: float, show_when_off: bool,
-                 locations_shown: int) -> None:
+                 locations_shown: int, high_value: HighValueRule = HighValueRule(),
+                 width: int = 515, font_scale: float = 1.6) -> None:
         # WindowTransparentForInput sets WS_EX_TRANSPARENT | WS_EX_LAYERED, so
         # clicks go to the game. WindowDoesNotAcceptFocus sets WS_EX_NOACTIVATE.
         super().__init__(None, Qt.WindowType.FramelessWindowHint
@@ -31,23 +35,31 @@ class Overlay(QWidget):
                          | Qt.WindowType.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setFixedWidth(WIDTH)
+        self.setFixedWidth(width)
+        self._scale = font_scale
         self._opacity = opacity
         self._show_when_off = show_when_off
         self._locations_shown = locations_shown
+        self._high_value = high_value
+        self._blinking: list[QWidget] = []
+        self._blink_on = False
+        self._blink_timer = QTimer(self)
+        self._blink_timer.setInterval(_BLINK_MS)
+        self._blink_timer.timeout.connect(self._blink)
         self._scanning = False
         self._moving = False
         self._drag_from: QPoint | None = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(4)
-        self._status = _label("", _DIM, 11, bold=True)
-        self._message = _label("", _AMBER, 11, wrap=True)
+        px = self._px
+        layout.setContentsMargins(px(12), px(8), px(12), px(8))
+        layout.setSpacing(px(4))
+        self._status = self._label("", _DIM, 11, bold=True)
+        self._message = self._label("", _AMBER, 11, wrap=True)
         self._results = QWidget()
         self._results_layout = QVBoxLayout(self._results)
-        self._results_layout.setContentsMargins(0, 4, 0, 0)
-        self._results_layout.setSpacing(6)
+        self._results_layout.setContentsMargins(0, px(4), 0, 0)
+        self._results_layout.setSpacing(px(6))
         for widget in (self._status, self._message, self._results):
             layout.addWidget(widget)
 
@@ -55,12 +67,20 @@ class Overlay(QWidget):
         self.set_scanning(False)
         self.move(self._keep_on_screen(QPoint(x, y)))
 
+    def _px(self, size: int) -> int:
+        return round(size * self._scale)
+
+    def _label(self, text: str, colour: str, size: int, bold: bool = False,
+               wrap: bool = False) -> QLabel:
+        return _label(text, colour, self._px(size), bold, wrap)
+
     # -- content ---------------------------------------------------------------
     def set_scanning(self, scanning: bool) -> None:
         self._scanning = scanning
         self._status.setText(f"● SCANNER: {'ON' if scanning else 'OFF'}")
         _colour(self._status, _GREEN if scanning else _DIM)
         self._clear_results()
+        self._blink_timer.stop()
         self._results.setVisible(scanning)
         self._refresh()
 
@@ -72,7 +92,7 @@ class Overlay(QWidget):
     def set_results(self, detections: list[Detection], prices: PriceBook) -> None:
         self._clear_results()
         if not detections:
-            self._add_result(_label("No cargo recognised yet", _DIM, 12))
+            self._add_result(self._label("No cargo recognised yet", _DIM, 12))
         total, incomplete = 0.0, False
         for det in detections:
             info = prices.get(det.name)
@@ -82,28 +102,56 @@ class Overlay(QWidget):
             incomplete |= value is None
 
             title = det.name + (f"  ·  {format_scu(det.scu)} SCU" if det.scu is not None else "")
-            self._add_row(_label(title, _RED if info.illegal else _TEXT, 13, bold=True, wrap=True),
-                          _label(f"{value:,.0f}" if value is not None else "—", _TEXT, 13, bold=True))
-            if best:
-                for offer in info.offers[:self._locations_shown]:
-                    self._add_row(_label(offer.location, _DIM, 11, wrap=True),
-                                  _label(f"{offer.price:,.0f} / SCU", _ACCENT, 11))
-            else:
+            high = self._high_value.matches(info, det.scu)
+            colour = _GOLD if high else _RED if info.illegal else _TEXT
+            self._add_row(self._label(title, colour, 13, bold=True, wrap=True),
+                          self._label(_worth(best, det.scu), _GOLD if high else _GREEN, 13, bold=True),
+                          illegal=info.illegal, high=high)
+            if not best:
                 reason = "No sell price reported" if prices.has_prices else "Prices not loaded"
-                self._add_row(_label(reason, _DIM, 11), None)
-        if total:
-            label = "EST. VALUE (partial)" if incomplete else "EST. VALUE"
-            self._add_row(_label(label, _DIM, 11, bold=True),
-                          _label(f"{total:,.0f} aUEC", _GREEN, 14, bold=True))
+                self._add_row(self._label(reason, _DIM, 11), None)
+            for i, offer in enumerate(info.offers[:self._locations_shown]):
+                self._add_row(self._label(offer.location, _DIM, 11, wrap=True),
+                              self._label(_worth(offer, det.scu), _DIM, 11) if i else None)
+        if len(detections) > 1 and total:
+            label = "TOTAL VALUE (partial)" if incomplete else "TOTAL VALUE"
+            self._add_row(self._label(label, _DIM, 11, bold=True),
+                          self._label(f"{total:,.0f} aUEC", _GREEN, 14, bold=True))
+        if self._blinking:
+            self._paint_blink()
+            if not self._blink_timer.isActive():
+                self._blink_timer.start()
+        else:
+            self._blink_timer.stop()
         self._refresh()
 
-    def _add_row(self, left: QLabel, right: QLabel | None) -> None:
+    def _blink(self) -> None:
+        self._blink_on = not self._blink_on
+        self._paint_blink()
+
+    def _paint_blink(self) -> None:
+        # Only the background blinks, so the text can be read at any moment.
+        fill = "rgba(255, 210, 63, 95)" if self._blink_on else "transparent"
+        for row in self._blinking:
+            row.setStyleSheet(f"#high_value {{ background: {fill}; border-radius: 3px; }}")
+
+    def _add_row(self, left: QLabel, right: QLabel | None, illegal: bool = False,
+                 high: bool = False) -> None:
         row = QWidget()
+        if high:
+            row.setObjectName("high_value")
+            row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+            self._blinking.append(row)
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
+        if illegal:
+            icon = QLabel()
+            icon.setObjectName("skull")
+            icon.setPixmap(skull_pixmap(self._px(_SKULL_SIZE), _RED, self.devicePixelRatioF()))
+            layout.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(left, 1)
         if right:
-            layout.addWidget(right, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+            layout.addWidget(right, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self._add_result(row)
 
     def _add_result(self, widget: QWidget) -> None:
@@ -112,6 +160,7 @@ class Overlay(QWidget):
         widget.show()
 
     def _clear_results(self) -> None:
+        self._blinking.clear()
         while (item := self._results_layout.takeAt(0)) is not None:
             item.widget().hide()
             item.widget().deleteLater()
@@ -121,7 +170,7 @@ class Overlay(QWidget):
                         or bool(self._message.text()))
         self._results_layout.activate()
         self.layout().activate()
-        height = self.layout().heightForWidth(WIDTH)
+        height = self.layout().heightForWidth(self.width())
         self.setFixedHeight(height if height > 0 else self.sizeHint().height())
 
     # -- moving ------------------------------------------------------------------
@@ -164,6 +213,15 @@ class Overlay(QWidget):
         painter.setBrush(QColor(8, 12, 18, round(255 * self._opacity)))
         painter.setPen(QPen(QColor(_AMBER if self._moving else "#2b4450"), 1))
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
+
+
+def _worth(offer: SellOffer | None, scu: float | None) -> str:
+    """What the whole amount sells for. Per SCU only if the amount is unknown."""
+    if offer is None:
+        return "—"
+    if scu is None:
+        return f"{offer.price:,.0f} aUEC per SCU"
+    return f"{offer.price * scu:,.0f} aUEC"
 
 
 def _label(text: str, colour: str, size: int, bold: bool = False, wrap: bool = False) -> QLabel:

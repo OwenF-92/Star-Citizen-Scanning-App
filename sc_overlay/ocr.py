@@ -11,7 +11,7 @@ import numpy as np
 class OcrLine:
     text: str
     left: float
-    center_y: float
+    center_y: float     # with the tilt of the MFD removed
     height: float
 
 
@@ -56,10 +56,30 @@ class OcrEngine:
     def read(self, image: np.ndarray) -> list[OcrLine]:
         # MFD text is upright, so the text-direction classifier is skipped.
         result, _ = self._ocr(image, use_cls=False)
+        boxes = [np.asarray(box, np.float32) for box, _, _ in result or []]
+        slope = _text_slope(boxes)
         lines = []
-        for box, text, _score in result or []:
-            xs, ys = [p[0] for p in box], [p[1] for p in box]
-            lines.append(OcrLine(text=str(text), left=float(min(xs)),
-                                 center_y=float(sum(ys) / len(ys)),
-                                 height=float(max(ys) - min(ys))))
+        for box, (_, text, _score) in zip(boxes, result or []):
+            center_x, center_y = box.mean(axis=0)
+            lines.append(OcrLine(text=str(text), left=float(box[:, 0].min()),
+                                 center_y=float(center_y - slope * center_x),
+                                 height=float(np.linalg.norm(box[3] - box[0]))))
         return lines
+
+
+def _text_slope(boxes: list[np.ndarray]) -> float:
+    """How far text drops per pixel to the right, because many MFDs are tilted.
+
+    Without this, an amount at the end of a row lands on the row below.
+    """
+    slopes, widths = [], []
+    for top_left, top_right, bottom_right, bottom_left in boxes:
+        across = (top_right + bottom_right - top_left - bottom_left) / 2
+        if across[0] > 2 * np.linalg.norm(bottom_left - top_left):   # long enough to judge
+            slopes.append(across[1] / across[0])
+            widths.append(across[0])
+    if not slopes:
+        return 0.0
+    order = np.argsort(slopes)
+    middle = np.searchsorted(np.cumsum(np.array(widths)[order]), sum(widths) / 2)
+    return float(slopes[order[middle]])     # median, where wide boxes count more

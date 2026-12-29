@@ -32,7 +32,7 @@ def test_names_stay_distinct_after_folding():
 
 def test_every_name_matches_itself():
     for name in NAMES:
-        assert [(d.name, d.scu) for d in MATCHER.parse_row(f"{name.upper()} 12 SCU")] == [(name, 12)]
+        assert [(d.name, d.scu) for d in MATCHER.parse_row(f"{name.upper()} 12.00 SCU")] == [(name, 12)]
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -43,13 +43,24 @@ def test_every_name_matches_itself():
     ("MedicalSupplies 1,200 SCU", [("Medical Supplies", 1200)]),
     ("GOLD32SCU", [("Gold", 32)]),
     ("G0LD 3O SCU", [("Gold", 30)]),
-    ("Gold 12/96 SCU", [("Gold", 12)]),
     ("Laranite 50 cSCU", [("Laranite", 0.5)]),
-    ("Titanium 64", [("Titanium", 64)]),
+    ("Titanium 64.00", [("Titanium", 64)]),
+    ("Titanium 64", [("Titanium", None)]),
     ("16 SCU Agricium", [("Agricium", 16)]),
     ("Gold 4 SCU Waste 9 SCU", [("Gold", 4), ("Waste", 9)]),
-    ("Ship Ammunition - Size 3 4", [("Ship Ammunition - Size 3", 4)]),
+    ("Ship Ammunition - Size 3 4.00 SCU", [("Ship Ammunition - Size 3", 4)]),
     ("Titanium 45%", [("Titanium", None)]),
+    # Real OCR readings of "CARGO[1]: DISTILLED SPIRITS 1.00 SCU"
+    ("CARGOLII: DISTILLED SPIRITS 1.00SCU", [("Distilled Spirits", 1)]),
+    ("CARGOI11:DISTILLEDSPIRITS 1.OOSCU", [("Distilled Spirits", 1)]),
+    ("CARGOII:DISTILLED SPIRITS 1OOSCU", [("Distilled Spirits", 1)]),
+    ("CARGOLI1 DISTILLED SPIRITS 1.OO SCU", [("Distilled Spirits", 1)]),
+    ("CARGOI1: DISTILLED SPIRITS 1OO SCU", [("Distilled Spirits", 1)]),
+    ("CARGO[12]: GOLD 16.50 SCU", [("Gold", 16.5)]),
+    ("CARGO[2]: IRON 1600 SCU", [("Iron", 16)]),
+    ("CARGO[2]: LARANITE 1 00 SCU", [("Laranite", 1)]),
+    ("CARGO[2]: LARANITE I.OO SCU", [("Laranite", 1)]),
+    ("CARGO[3]: TIN 1,250.00 SCU", [("Tin", 1250)]),
     ("Told", []), ("SHIELDS 100%", []), ("CARGO MANIFEST", []), ("CREW 4", []),
     ("TOTAL 96 SCU", []), ("HULL STATUS", []), ("DRAKE CUTLASS BLACK", []),
 ])
@@ -63,9 +74,9 @@ def test_alias():
 
 
 def test_columns_join_and_duplicates_add_up():
-    lines = [OcrLine("8 SCU", 300, 101, 20), OcrLine("Gold", 10, 100, 20),
-             OcrLine("Gold", 10, 130, 20), OcrLine("4 SCU", 300, 131, 20)]
-    assert group_rows(lines) == ["Gold 8 SCU", "Gold 4 SCU"]
+    lines = [OcrLine("8 SCU", 300, 101, 20), OcrLine("CARGO[1]: Gold", 10, 100, 20),
+             OcrLine("CARGO[2]: Gold", 10, 130, 20), OcrLine("4 SCU", 300, 131, 20)]
+    assert group_rows(lines) == ["CARGO[1]: Gold 8 SCU", "CARGO[2]: Gold 4 SCU"]
     assert MATCHER.parse(lines) == [Detection("Gold", 12, 100)]
 
 
@@ -154,7 +165,7 @@ def mfd(rows, seed=0, shift=(0, 0), light=0):
     return np.dstack([np.clip(image, 0, 255).astype(np.uint8)] * 3)
 
 
-CARGO = ["Quantainium 32 SCU", "Stims 8 SCU", "Gold 64 SCU"]
+CARGO = ["CARGO[1]: Quantainium 32 SCU", "CARGO[2]: Stims 8 SCU", "CARGO[3]: Gold 64 SCU"]
 
 
 def test_change_detector():
@@ -165,7 +176,7 @@ def test_change_detector():
     assert not detector.changed(detail(mfd(CARGO, seed=1)))
     assert not detector.changed(detail(mfd(CARGO, seed=1, light=30)))
     assert not detector.changed(detail(mfd(CARGO, seed=1, shift=(4, -3))))
-    assert detector.changed(detail(mfd(["Quantainium 32 SCU", "Waste 8 SCU", "Gold 64 SCU"], seed=1)))
+    assert detector.changed(detail(mfd([CARGO[0], "CARGO[2]: Waste 8 SCU", CARGO[2]], seed=1)))
     assert detector.changed(detail(mfd([], seed=1)))
 
 
@@ -190,7 +201,7 @@ def test_ocr_runs_only_when_needed(monkeypatch):
 
     run(4.5)
     assert len(reads) == 1 and len(sent) == 1       # steady picture: one read, one redraw
-    text[0] = ["Waste 9 SCU"]
+    text[0] = ["CARGO[1]: Waste 9 SCU"]
     frame[0] = mfd(text[0])
     run(0.25)
     assert len(reads) == 2 and "Waste" in sent[-1]  # new cargo: read at the next check
@@ -199,3 +210,106 @@ def test_ocr_runs_only_when_needed(monkeypatch):
     before = len(reads)
     run(10)
     assert len(reads) - before == 2                 # safety re-read every 5 s
+
+
+def test_tilted_rows():
+    def box(x, y, width):   # drops 1 pixel for every 7 to the right
+        return np.float32([[x, y + x / 7], [x + width, y + (x + width) / 7],
+                           [x + width, y + 20 + (x + width) / 7], [x, y + 20 + x / 7]])
+    from sc_overlay.ocr import OcrEngine
+    engine = OcrEngine.__new__(OcrEngine)
+    engine._ocr = lambda image, use_cls: ([
+        (box(0, 0, 260), "CARGO[1]: GOLD", 1), (box(300, 0, 80), "1.00 SCU", 1),
+        (box(0, 34, 260), "CARGO[2]: WASTE", 1), (box(300, 34, 80), "2.00 SCU", 1)], None)
+    assert [(d.name, d.scu) for d in MATCHER.parse(engine.read(None))] == [("Gold", 1), ("Waste", 2)]
+
+
+@pytest.mark.parametrize("row, expected", [
+    ("AMIOSHI PLAGUE + 2 DECARI POD + 1", []),
+    ("PITAMBU + 6", []),
+    ("INFO PARTS CARGO", []),
+    ("INFO PARTS CARGO PITAMBU + 6", []),       # the tab, then a floating label
+    ("PITAMBU + 6 CARGO[1]: GOLD 2.00 SCU DECARI POD + 1", [("Gold", 2)]),
+    ("CARGO[1]: UNKNOWN THING 2.00 SCU PITAMBU + 6", []),
+])
+def test_only_labelled_rows_count(row, expected):
+    lines = [OcrLine(row, 0, 0, 20)]
+    assert [(d.name, d.scu) for d in MATCHER.parse(lines)] == expected
+
+
+def test_self_correction(monkeypatch):
+    clock, text, events = [100.0], [[]], []
+    monkeypatch.setattr(scanner_module.time, "monotonic", lambda: clock[0])
+    s = scanner_module.Scanner(Config(), MATCHER, lambda _, r: None, lambda e: None,
+                               lambda t: None, lambda _, on: events.append(on))
+    s._grab = lambda _: mfd(text[0])
+    s._read = lambda _: (None, [OcrLine(t, 0, i * 40, 20) for i, t in enumerate(text[0])])
+
+    def run(seconds):
+        for _ in range(int(seconds / 0.25)):
+            s._scan(None, s._session)
+            clock[0] += 0.25
+
+    # Cargo is on the MFD when V turns the scanner off: it must stay off.
+    s.set_active(True)
+    s._start_session()
+    text[0] = CARGO
+    run(5)
+    s.set_active(False, watch=True)
+    run(10)
+    assert events == []
+    # The MFD clears, then new cargo appears: V was out of step, so switch on.
+    text[0] = []
+    run(5)
+    text[0] = CARGO
+    run(2)
+    assert events == [True]
+    # No cargo for two minutes: switch off.
+    events.clear()
+    s.set_active(True)
+    s._start_session()
+    text[0] = []
+    run(110)
+    assert events == []
+    run(12)
+    assert events[0] is False
+
+
+def test_fetch_is_parallel_and_reuses_terminals(tmp_path, monkeypatch):
+    import time
+    calls = []
+    data = {"commodities_prices_all": [{"commodity_name": "Gold", "id_terminal": 1,
+                                        "terminal_name": "TDD", "price_sell": 7000}],
+            "commodities": [{"name": "Gold", "is_illegal": 0}],
+            "terminals": [{"id": 1, "star_system_name": "Stanton", "is_available_live": 1}]}
+
+    def get(base, resource):
+        calls.append(resource)
+        time.sleep(0.3)
+        if "bad" in base:
+            raise prices.requests.ConnectionError("down")
+        return data[resource]
+    monkeypatch.setattr(prices, "_get", get)
+    path = tmp_path / "t.json"
+
+    started = time.monotonic()
+    book = prices.fetch(["good"], terminals_path=path)
+    assert time.monotonic() - started < 0.6         # 0.9 s if done one by one
+    assert book.get("Gold").offers[0].location == "TDD (Stanton)"
+
+    calls.clear()
+    book = prices.fetch(["bad", "good"], ["Stanton"], path)     # falls back to host two
+    assert "terminals" not in calls
+    assert book.get("Gold").offers[0].location == "TDD (Stanton)"
+
+
+@pytest.mark.parametrize("saved, expected", [
+    ({"overlay_x": 24, "overlay_y": 24}, (15, 9, 1.6)),
+    ({"overlay_x": 15, "overlay_y": 53, "overlay_width": 515, "overlay_font_scale": 1.35}, (15, 9, 1.6)),
+    ({"overlay_x": 700, "overlay_y": 24, "overlay_width": 515, "overlay_font_scale": 1.35}, (700, 24, 1.35)),
+])
+def test_old_default_layout_is_updated_but_a_chosen_one_stays(tmp_path, saved, expected):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(saved))
+    cfg = Config.load(path)
+    assert (cfg.overlay_x, cfg.overlay_y, cfg.overlay_font_scale) == expected

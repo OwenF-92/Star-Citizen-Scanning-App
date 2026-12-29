@@ -12,11 +12,20 @@ from .ocr import OcrLine
 # Characters OCR mixes up are folded together, in both the names and the text.
 _FOLD = str.maketrans({"0": "o", "1": "l", "i": "l", "|": "l", "5": "s", "8": "b"})
 
-# "32 SCU", "32SCU", "1,200 SCU", "12/96 SCU" (12 is used), "50 cSCU"
-_SCU = re.compile(
-    r"(?<![\d.,/])(\d[\dOo,]*(?:\.\d+)?)(?:\s*/\s*\d[\dOo,.]*)?\s*([cmuµμ]?)[S5]CU(?![A-Za-z])",
-    re.IGNORECASE)
-_BARE_NUMBER = re.compile(r"[xX]?(\d[\d,]*(?:\.\d+)?)[xX]?")
+# The MFD shows rows like "CARGO[1]: DISTILLED SPIRITS 1.00 SCU".
+# The bracketed index comes back as "CARGOLII:", "CARGOI11:" and so on.
+# The index must be there: the "CARGO" tab above the list has none.
+_PREFIX = re.compile(r"\b[CG]AR[CG][O0Q]\s?[\[\](){}|\dLIli]{1,6}\s*[:;.]?", re.IGNORECASE)
+
+# Zeros are often read as the letter O, and ones as I or l.
+_D = r"[\dOoIl|]"
+_AMOUNT = (rf"((?:\d|(?<![A-Za-z0-9])[OIl|]){_D}*(?:,{_D}{{3}})*)"   # whole part
+           rf"(?:\s?[.,]\s?({_D}{{1,3}}))?")                 # decimals
+_SCU = re.compile(rf"(?<![\d.,]){_AMOUNT}\s*([cmuµμ]?)[S5][CG]U(?![A-Za-z])", re.IGNORECASE)
+# "1 00 SCU": the dot was read as a space.
+_SPLIT_DECIMALS = re.compile(rf"(?<![A-Za-z\d.,])({_D}+)\s({_D}{{2}})(?=\s*[S5][CG]U)", re.IGNORECASE)
+# Without "SCU" (cut off by the capture box), only trust numbers with decimals.
+_BARE_NUMBER = re.compile(rf"(\d{_D}*)[.,]({_D}{{2}})")
 _UNIT_FACTOR = {"": 1.0, "c": 1e-2, "m": 1e-3, "u": 1e-6, "µ": 1e-6, "μ": 1e-6}
 _MAX_WORDS = 5
 
@@ -34,14 +43,24 @@ def fold(text: str) -> str:
     return "".join(ch for ch in folded if ch.isalnum())
 
 
-def _to_number(text: str) -> float:
-    return float(text.replace(",", "").replace("O", "0").replace("o", "0"))
+def _digits(text: str) -> str:
+    return text.translate(str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1",
+                                         "i": "1", "L": "1", "|": "1", ",": None}))
+
+
+def _to_number(whole: str, decimals: str | None) -> float:
+    if decimals is None and "," not in whole and len(whole) >= 3:
+        # The MFD always shows two decimals, and OCR sometimes loses the small
+        # dot: "100 SCU" on screen is really "1.00 SCU".
+        whole, decimals = whole[:-2], whole[-2:]
+    return float(f"{_digits(whole)}.{_digits(decimals or '0')}")
 
 
 class CommodityMatcher:
     def __init__(self, names: Iterable[str], threshold: int = 82,
-                 aliases: dict[str, str] | None = None) -> None:
+                 aliases: dict[str, str] | None = None, require_label: bool = True) -> None:
         self._threshold = threshold
+        self._require_label = require_label
         self._by_key: dict[str, str] = {}
         for name in names:
             self._by_key.setdefault(fold(name), name)
@@ -54,7 +73,7 @@ class CommodityMatcher:
         """Find every commodity; repeated entries are added together."""
         found: dict[str, Detection] = {}
         for row in group_rows(lines):
-            for det in self.parse_row(row):
+            for det in self._parse_labelled(row) if self._require_label else self.parse_row(row):
                 old = found.get(det.name)
                 if old:
                     amounts = [d.scu for d in (old, det) if d.scu is not None]
@@ -63,16 +82,31 @@ class CommodityMatcher:
                 found[det.name] = det
         return list(found.values())
 
+    def _parse_labelled(self, row: str) -> list[Detection]:
+        """Only read what follows a "CARGO[n]:" label, up to its amount.
+
+        This ignores the names the HUD floats over loot on the ground, such as
+        "DECARI POD + 1", even when they drift across the MFD.
+        """
+        labels = list(_PREFIX.finditer(row))
+        ends = [m.start() for m in labels[1:]] + [len(row)]
+        found = []
+        for label, end in zip(labels, ends):
+            entry = _join_decimals(row[label.end():end])
+            amount = _SCU.search(entry)
+            found += self.parse_row(entry[:amount.end()] if amount else entry)[:1]
+        return found
+
     def parse_row(self, text: str) -> list[Detection]:
         tokens = _tokenize(text)
         matches = self._find_names(tokens)
         used = {i for start, end, _, _ in matches for i in range(start, end)}
 
-        # Prefer amounts marked "SCU"; otherwise accept one plain number per row.
+        # Prefer amounts marked "SCU"; otherwise accept one number with decimals.
         amounts = {i: t for i, t in enumerate(tokens) if isinstance(t, float)}
         if not amounts:
             plain = {i: _BARE_NUMBER.fullmatch(t) for i, t in enumerate(tokens) if i not in used}
-            plain = {i: _to_number(m[1]) for i, m in plain.items() if m}
+            plain = {i: _to_number(m[1], m[2]) for i, m in plain.items() if m}
             amounts = plain if len(plain) == 1 else {}
 
         results = []
@@ -125,13 +159,18 @@ class CommodityMatcher:
         return self._threshold
 
 
+def _join_decimals(text: str) -> str:
+    return _SPLIT_DECIMALS.sub(r"\1.\2", text)
+
+
 def _tokenize(text: str) -> list:
     """Split into words (str) and SCU amounts (float)."""
+    text = _join_decimals(_PREFIX.sub(" ", text))
     tokens: list = []
     pos = 0
     for m in _SCU.finditer(text):
         tokens += _words(text[pos:m.start()])
-        tokens.append(_to_number(m[1]) * _UNIT_FACTOR[m[2].lower()])
+        tokens.append(_to_number(m[1], m[2]) * _UNIT_FACTOR[m[3].lower()])
         pos = m.end()
     return tokens + _words(text[pos:])
 
