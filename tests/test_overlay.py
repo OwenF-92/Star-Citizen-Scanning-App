@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 
+from sc_overlay.manifest import Report, ShipInfo
 from sc_overlay.matcher import Detection
 from sc_overlay.overlay import Overlay
 from sc_overlay.prices import Commodity, PriceBook, SellOffer
@@ -20,9 +21,9 @@ def test_box_grows_and_shrinks_with_results():
     closed = overlay.height()
     book = PriceBook({"Gold": Commodity("Gold", False, (SellOffer(7000, "TDD Area 18"),))}, 1)
     overlay.set_scanning(True)
-    overlay.set_results([Detection("Gold", 8, 100)], book)
+    overlay.set_results(Report([Detection("Gold", 8, 100)]), book)
     one = overlay.height()
-    overlay.set_results([Detection("Gold", 8, 100), Detection("Maze", 2, 100)], book)
+    overlay.set_results(Report([Detection("Gold", 8, 100), Detection("Maze", 2, 100)]), book)
     assert closed < one < overlay.height()
     overlay.set_scanning(False)
     assert overlay.height() == closed
@@ -61,7 +62,7 @@ def test_skull_only_on_illegal_cargo():
     overlay.set_scanning(True)
 
     def skulls(*names):
-        overlay.set_results([Detection(n, 1, 100) for n in names], book)
+        overlay.set_results(Report([Detection(n, 1, 100) for n in names]), book)
         return len([w for w in overlay.findChildren(QLabel, "skull") if not w.isHidden()
                     and overlay._results_layout.indexOf(w.parentWidget()) >= 0])
 
@@ -88,10 +89,31 @@ def test_blink_runs_only_when_needed():
     book = PriceBook({"Elespo": Commodity("Elespo", False, (SellOffer(15000, "A"),)),
                       "Waste": Commodity("Waste", False, (SellOffer(400, "A"),))}, 1)
     overlay.set_scanning(True)
-    overlay.set_results([Detection("Waste", 1, 100)], book)
+    overlay.set_results(Report([Detection("Waste", 1, 100)]), book)
     assert not overlay._blink_timer.isActive()
-    overlay.set_results([Detection("Waste", 1, 100), Detection("Elespo", 2, 100)], book)
+    overlay.set_results(Report([Detection("Waste", 1, 100), Detection("Elespo", 2, 100)]), book)
     assert overlay._blink_timer.isActive() and len(overlay._blinking) == 1
     overlay.set_scanning(False)
     assert not overlay._blink_timer.isActive()
     overlay._blink()
+
+
+def test_ship_and_passengers_are_shown():
+    from PyQt6.QtWidgets import QLabel
+    overlay = Overlay(10, 10, 0.8, True, 1)
+    overlay.set_scanning(True)
+    ship = ShipInfo("DRAKE CUTTER RAMBLER", "EXPEDITION", "SOMEONE", (1712, 5983, 5330), 89890)
+    overlay.set_results(Report([], ("A B", "C D"), ship, "No cargo listed"), PriceBook())
+    texts = [label.text() for label in overlay._results.findChildren(QLabel)]
+    for text in ("DRAKE CUTTER RAMBLER", "SOMEONE", "1.7K  ·  6.0K  ·  5.3K", "90K T",
+                 "2 PASSENGERS ON BOARD", "A B", "No cargo listed"):
+        assert text in texts
+
+
+def test_owner_flashes():
+    overlay = Overlay(10, 10, 0.8, True, 1)
+    overlay.set_scanning(True)
+    for owner, flashes in (("SOMEONE", 1), ("UNKNOWN", 0), ("", 0)):
+        overlay.set_results(Report(ship=ShipInfo("DRAKE CUTTER", owner=owner)), PriceBook())
+        assert len(overlay._blinking) == flashes
+        assert overlay._blink_timer.isActive() == bool(flashes)

@@ -5,14 +5,16 @@ from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from .matcher import Detection
+from .manifest import Report, ShipInfo, short_number
 from .prices import HighValueRule, PriceBook, SellOffer
 from .skull import skull_pixmap
 
 _SKULL_SIZE = 22
 _BLINK_MS = 500     # on for half a second, off for half a second
 _GOLD = "#ffd23f"
-_TEXT, _DIM = "#e8f1f5", "#93a4af"
+_GOLD_FILL = "rgba(255, 210, 63, 95)"
+_OWNER_FILL = "rgba(79, 209, 232, 120)"     # cyan, to tell it from valuable cargo
+_TEXT, _DIM, _CYAN = "#e8f1f5", "#93a4af", "#4fd1e8"
 _GREEN, _RED, _AMBER = "#58d68d", "#ff6b6b", "#ffc857"
 
 
@@ -25,7 +27,7 @@ class Overlay(QWidget):
 
     def __init__(self, x: int, y: int, opacity: float, show_when_off: bool,
                  locations_shown: int, high_value: HighValueRule = HighValueRule(),
-                 width: int = 515, font_scale: float = 1.6) -> None:
+                 width: int = 515, font_scale: float = 1.6, blink_owner: bool = True) -> None:
         # WindowTransparentForInput sets WS_EX_TRANSPARENT | WS_EX_LAYERED, so
         # clicks go to the game. WindowDoesNotAcceptFocus sets WS_EX_NOACTIVATE.
         super().__init__(None, Qt.WindowType.FramelessWindowHint
@@ -41,7 +43,8 @@ class Overlay(QWidget):
         self._show_when_off = show_when_off
         self._locations_shown = locations_shown
         self._high_value = high_value
-        self._blinking: list[QWidget] = []
+        self._blink_owner = blink_owner
+        self._blinking: list[tuple[QWidget, str]] = []      # row and its colour
         self._blink_on = False
         self._blink_timer = QTimer(self)
         self._blink_timer.setInterval(_BLINK_MS)
@@ -89,10 +92,15 @@ class Overlay(QWidget):
         self._message.setVisible(bool(text))
         self._refresh()
 
-    def set_results(self, detections: list[Detection], prices: PriceBook) -> None:
+    def set_results(self, report: Report, prices: PriceBook) -> None:
         self._clear_results()
+        detections = report.cargo
+        if report.ship:
+            self._add_ship(report.ship)
+        if report.people:
+            self._add_people(report.people)
         if not detections:
-            self._add_result(self._label("No cargo recognised yet", _DIM, 12))
+            self._add_result(self._label(report.note or "No cargo recognised yet", _DIM, 12))
         total, incomplete = 0.0, False
         for det in detections:
             info = prices.get(det.name)
@@ -106,7 +114,7 @@ class Overlay(QWidget):
             colour = _GOLD if high else _RED if info.illegal else _TEXT
             self._add_row(self._label(title, colour, 13, bold=True, wrap=True),
                           self._label(_worth(best, det.scu), _GOLD if high else _GREEN, 13, bold=True),
-                          illegal=info.illegal, high=high)
+                          illegal=info.illegal, blink=_GOLD_FILL if high else "")
             if not best:
                 reason = "No sell price reported" if prices.has_prices else "Prices not loaded"
                 self._add_row(self._label(reason, _DIM, 11), None)
@@ -125,23 +133,51 @@ class Overlay(QWidget):
             self._blink_timer.stop()
         self._refresh()
 
+    def _add_ship(self, ship: ShipInfo) -> None:
+        """The INFO tab: ship, owner, signature and mass."""
+        if ship.name:
+            self._add_result(self._label(ship.name, _CYAN, 14, bold=True, wrap=True))
+        if ship.detail:
+            self._add_result(self._label(ship.detail, _DIM, 11, wrap=True))
+        if ship.owner:
+            flash = ship.has_owner and self._blink_owner
+            self._add_row(self._label("OWNER", _TEXT if flash else _DIM, 12, bold=True),
+                          self._label(ship.owner, _TEXT, 14 if flash else 12, bold=True),
+                          blink=_OWNER_FILL if flash else "")
+        elif ship.no_owner:
+            self._add_row(self._label("OWNER", _DIM, 11, bold=True),
+                          self._label("none listed", _DIM, 12))
+        facts = (("SIGNATURE", "  ·  ".join(short_number(n) for n in ship.signature if n)),
+                 ("MASS", f"{short_number(ship.mass)} T" if ship.mass else ""),
+                 ("MODE", ship.mode))
+        for title, value in facts:
+            if value:
+                self._add_row(self._label(title, _DIM, 11, bold=True),
+                              self._label(value, _TEXT, 12, bold=True))
+
+    def _add_people(self, people: tuple[str, ...]) -> None:
+        count = f"{len(people)} PASSENGER{'S' if len(people) > 1 else ''} ON BOARD"
+        self._add_result(self._label(count, _AMBER, 13, bold=True))
+        for name in people:
+            self._add_result(self._label(name, _TEXT, 12, wrap=True))
+
     def _blink(self) -> None:
         self._blink_on = not self._blink_on
         self._paint_blink()
 
     def _paint_blink(self) -> None:
         # Only the background blinks, so the text can be read at any moment.
-        fill = "rgba(255, 210, 63, 95)" if self._blink_on else "transparent"
-        for row in self._blinking:
-            row.setStyleSheet(f"#high_value {{ background: {fill}; border-radius: 3px; }}")
+        for row, colour in self._blinking:
+            fill = colour if self._blink_on else "transparent"
+            row.setStyleSheet(f"#blinking {{ background: {fill}; border-radius: 3px; }}")
 
     def _add_row(self, left: QLabel, right: QLabel | None, illegal: bool = False,
-                 high: bool = False) -> None:
+                 blink: str = "") -> None:
         row = QWidget()
-        if high:
-            row.setObjectName("high_value")
+        if blink:
+            row.setObjectName("blinking")
             row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-            self._blinking.append(row)
+            self._blinking.append((row, blink))
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
         if illegal:

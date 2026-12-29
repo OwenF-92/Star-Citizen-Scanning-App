@@ -184,7 +184,7 @@ def test_ocr_runs_only_when_needed(monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(scanner_module.time, "monotonic", lambda: clock[0])
     sent, reads, frame, text = [], [], [mfd(CARGO)], [CARGO]
-    s = scanner_module.Scanner(Config(), MATCHER, lambda _, r: sent.append([d.name for d in r]),
+    s = scanner_module.Scanner(Config(), MATCHER, lambda _, r: sent.append([d.name for d in r.cargo]),
                                lambda e: None, lambda t: None)
     s._session, s._active = 1, True
     s._grab = lambda _: frame[0]
@@ -240,7 +240,7 @@ def test_only_labelled_rows_count(row, expected):
 def test_self_correction(monkeypatch):
     clock, text, events = [100.0], [[]], []
     monkeypatch.setattr(scanner_module.time, "monotonic", lambda: clock[0])
-    s = scanner_module.Scanner(Config(), MATCHER, lambda _, r: None, lambda e: None,
+    s = scanner_module.Scanner(Config(), MATCHER, lambda *_: None, lambda e: None,
                                lambda t: None, lambda _, on: events.append(on))
     s._grab = lambda _: mfd(text[0])
     s._read = lambda _: (None, [OcrLine(t, 0, i * 40, 20) for i, t in enumerate(text[0])])
@@ -260,9 +260,9 @@ def test_self_correction(monkeypatch):
     assert events == []
     # The MFD clears, then new cargo appears: V was out of step, so switch on.
     text[0] = []
-    run(5)
+    run(12)
     text[0] = CARGO
-    run(2)
+    run(6)
     assert events == [True]
     # No cargo for two minutes: switch off.
     events.clear()
@@ -313,3 +313,181 @@ def test_old_default_layout_is_updated_but_a_chosen_one_stays(tmp_path, saved, e
     path.write_text(json.dumps(saved))
     cfg = Config.load(path)
     assert (cfg.overlay_x, cfg.overlay_y, cfg.overlay_font_scale) == expected
+
+
+def test_banner_edge_fires_once_per_scan():
+    from sc_overlay.banner import RisingEdge
+    edge = RisingEdge()
+    seen = [edge.update(v) for v in (0, 1, 1, 0, 1, 0, 0, 0, 1)]
+    assert [bool(s) for s in seen] == [False, True, False, False, False, False, False, False, True]
+
+
+def test_banner_region_is_centred_on_the_right_monitor():
+    from sc_overlay.banner import banner_region, monitor_for
+    screens = [{"left": 0, "top": 0, "width": 1920, "height": 1080},
+               {"left": 1920, "top": 0, "width": 3440, "height": 1440}]
+    monitor = monitor_for({"left": 4000, "top": 900, "width": 400, "height": 200}, screens)
+    assert monitor is screens[1]
+    r = banner_region(monitor)
+    assert r["left"] + r["width"] / 2 == 1920 + 1720
+    assert r["top"] < 1440 * 0.55 < r["top"] + r["height"]
+
+
+def test_banner_detector():
+    from sc_overlay.banner import BannerDetector
+    words = []
+    detector = BannerDetector(lambda image: words.append(1) or "MODERATE")
+    scene = np.full((137, 260, 3), 60, np.uint8)
+    assert detector.look(scene, 1440) is None and not words      # nothing there: no OCR
+    height, width = detector._template.shape
+    scene[60:60 + height, 90:90 + width] += (detector._template // 2)[..., None]
+    assert detector.look(scene, 1440) == 100
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("88%", 88), ("88%/", 88), ("5%", 5), ("1O%", 10), ("100%", 99), ("SCANNED", 100),
+    ("SCANNFD", 100), ("SCANNING", None), ("STRONG", None), ("104.1m", None), ("", None),
+])
+def test_reads_the_text_over_the_bar(text, expected):
+    from sc_overlay.banner import BannerDetector
+    scene = np.full((137, 260, 3), 60, np.uint8)
+    scene[80:85, 90:170] = (255, 255, 0)        # the cyan bar, centred
+    assert BannerDetector(lambda _: text).look(scene, 1440) == expected
+
+
+INFO_ROWS = ["INFO PARTS CARGO", "DRAKE CUTTER RAMBLER", "EXPEDITION", "DRAKE CUTTER RAMBLER",
+             "UNKNOWAN", "OWNER:PICKLERSWIFT", "SIGNATURE: 1712.4 W S963.0 4 5330.0", ". MASS: 89690.851"]
+
+
+def test_ship_info():
+    from sc_overlay.manifest import parse_ship, short_number
+    ship = parse_ship(INFO_ROWS)
+    assert (ship.name, ship.detail, ship.owner) == ("DRAKE CUTTER RAMBLER", "EXPEDITION", "PICKLERSWIFT")
+    assert [short_number(n) for n in ship.signature] == ["1.7K", "6.0K", "5.3K"]
+    assert short_number(ship.mass) == "90K"
+    assert parse_ship(["CARGO[1]: DISTILLED SPIRITS 1.00 SCU"]) is None
+
+
+@pytest.mark.parametrize("row, name", [
+    ("PASSENGERIII:LENNARD FRANCISCO", "LENNARD FRANCISCO"),
+    ('PASSENGERI2I:KATASHI "HIGHBALL"REININGE', 'KATASHI "HIGHBALL" REININGE'),
+    ('PASSENGERI2IKATASHI "HIGHBALL"REININGE', 'KATASHI "HIGHBALL" REININGE'),
+    ("SENGERLII:LENNARD FRANCISCO", "LENNARD FRANCISCO"),
+    ("PASSENGER[1]: ISAAC_01", "ISAAC_01"),
+    ("OWNER:PICKLERSWIFT", None), ("CARGO[1]: COPPER 1.00 SCU", None),
+])
+def test_passengers(row, name):
+    from sc_overlay.manifest import parse_people
+    assert parse_people([row]) == ((name,) if name else ())
+
+
+def test_tabs_are_combined_but_ships_are_not():
+    s = scanner_module.Scanner(Config(), MATCHER, lambda *_: None, lambda e: None, lambda t: None)
+
+    def read(now, *rows):
+        s._understand([OcrLine(r, 0, i * 40, 20) for i, r in enumerate(rows)], now)
+        return (s._ship.owner if s._ship else None, s._people, [d.name for d in s._last_read])
+
+    listing = ("CARGO[1]: GOLD 1.00 SCU", "PASSENGER[1]: LENNARD FRANCISCO")
+    crew = ("LENNARD FRANCISCO",)
+    assert read(0, *INFO_ROWS) == ("PICKLERSWIFT", (), [])
+    assert read(5, *listing) == ("PICKLERSWIFT", crew, ["Gold"])
+    assert read(10, *INFO_ROWS) == ("PICKLERSWIFT", crew, ["Gold"])
+    assert read(12, "MISC FREELANCER DUR", "OWNER: SOMEONE_ELSE") == ("SOMEONE_ELSE", (), [])
+    assert read(14, *listing) == ("SOMEONE_ELSE", crew, ["Gold"])
+    assert read(16, "CARGO[1]: WASTE 1.00 SCU") == (None, (), ["Waste"])    # a different list
+    read(20, *INFO_ROWS)
+    assert read(60, "CARGO[1]: WASTE 1.00 SCU")[0] is None                  # too long ago
+
+
+def test_scanned_switches_on_and_reports_an_empty_ship(monkeypatch):
+    clock, sent, events = [100.0], [], []
+    monkeypatch.setattr(scanner_module.time, "monotonic", lambda: clock[0])
+    s = scanner_module.Scanner(Config(), MATCHER, lambda _, r: sent.append((len(r.cargo), r.note)),
+                               lambda e: None, lambda t: None, lambda _, on: events.append(on))
+    s._grab = lambda _: mfd([])
+    s._read = lambda _: (None, [])
+    s._hud_shows(40)
+    s._hud_shows(100)
+    assert events == [True, True]
+    s.set_active(True)
+    s._start_session()
+    s._scan_finished = True
+    for _ in range(12):
+        s._scan(None, s._session)
+        clock[0] += 0.25
+    assert sent == [(0, "No cargo recognised yet"), (0, "Scanned: no cargo listed")]
+
+
+def test_progress_is_shown_while_scanning(monkeypatch):
+    sent = []
+    s = scanner_module.Scanner(Config(), MATCHER, lambda _, r: sent.append(r.note),
+                               lambda e: None, lambda t: None)
+    s._grab = lambda _: mfd([])
+    s._read = lambda _: (None, [])
+    s.set_active(True)
+    for state in (30, 30, 88):
+        s._hud_shows(state)
+        s._scan(None, s._session)
+    assert sent == ["Scanning… 30%", "Scanning… 88%"]
+
+
+def test_numbers_need_two_readings_that_agree():
+    from sc_overlay.manifest import NumberVote, ShipInfo
+    vote, ship = NumberVote(), ShipInfo("DRAKE CUTTER", owner="A")
+    vote.add(ShipInfo(signature=(1712, 4963), mass=89890), 2)
+    vote.add(ShipInfo(signature=(1712, 4963), mass=89890), 2)     # the same still picture
+    assert vote.apply(ship).signature == () and not vote.complete
+    vote.add(ShipInfo(signature=(1712, 5983, 5330)), 1.5)
+    assert vote.apply(ship).signature == (1712,)
+    vote.add(ShipInfo(signature=(1712, 5963, 5320), mass=89690), 3)
+    assert vote.complete
+    assert [round(n, -2) for n in vote.apply(ship).signature] == [1700, 6000, 5300]
+
+
+@pytest.mark.parametrize("owner, expected", [("PICKLERSWIFT", True), ("", False),
+                                             ("UNKNOWN", False), ("UNKNOWAN", False), ("NONE", False)])
+def test_has_owner(owner, expected):
+    from sc_overlay.manifest import ShipInfo
+    assert ShipInfo("X", owner=owner).has_owner is expected
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("90°STRONG", True), ("90 STRONG ", True), (" sTrRonG ", True), ("8  MODERATE -", True),
+    ("45° WEAK", True), ("WEAK", True), ("5°", True), ("9M0DERATE", True),
+    ("", False), ("CRHODPALS", False), ("-35", False), ("90", False), ("-45°", False), ("SCRAP", False),
+])
+def test_scan_mode_words(text, expected):
+    from sc_overlay.banner import BannerDetector
+    blank = np.zeros((37, 60, 3), np.uint8)
+    assert BannerDetector(lambda _: text).scan_mode(blank, blank, 1440) is expected
+
+
+def test_same_owner_read_differently_does_not_switch_on():
+    events = []
+    s = scanner_module.Scanner(Config(), MATCHER, lambda *_: None, lambda e: None, lambda t: None,
+                               lambda _, on: events.append(on))
+
+    def read(*rows):
+        s._understand([OcrLine(r, 0, i * 40, 20) for i, r in enumerate(rows)], 0)
+        s._auto_switch(1, scanner_module.time.monotonic())
+
+    s.set_active(True)
+    s._start_session()
+    read(*INFO_ROWS)
+    s.set_active(False)
+    read("ORAKE CUTTER RAMBLER", "OWNER: PICKLERSWFT")
+    assert events == []
+    read("MISC FREELANCER", "OWNER: SOMEONE_ELSE")
+    assert events == [True]
+
+
+def test_ship_without_an_owner_is_another_ship():
+    from sc_overlay.manifest import parse_ship
+    rows = ["DRAKE CUTTER RAMBLER", "EXPEDITION", "DRAKE CUTTER RAMBLER", "UNKNOWN",
+            "SIGNATURE: 1712.4 W 5983.0 5330.0", "MASS: 89890.85 T", "MODE:SCM MOO"]
+    ship, owned = parse_ship(rows), parse_ship(INFO_ROWS)
+    assert ship.no_owner and ship.mode == "SCM" and not owned.no_owner
+    assert not owned.same_ship(ship) and not ship.same_ship(owned)
+    assert not parse_ship(["OWNER: X", "MASS: 1.0"]).no_owner
+    assert not parse_ship(["MASS: 89890.85 T", "MODE: SCM MODE"]).no_owner   # scrolled down

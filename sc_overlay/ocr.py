@@ -53,6 +53,11 @@ class OcrEngine:
         self._ocr = RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1,
                              det_limit_side_len=480)
 
+    def read_word(self, image: np.ndarray) -> str:
+        """Read one small crop that holds a single word (much faster than read)."""
+        result, _ = self._ocr(image, use_det=False, use_cls=False, use_rec=True)
+        return str(result[0][0]) if result else ""
+
     def read(self, image: np.ndarray) -> list[OcrLine]:
         # MFD text is upright, so the text-direction classifier is skipped.
         result, _ = self._ocr(image, use_cls=False)

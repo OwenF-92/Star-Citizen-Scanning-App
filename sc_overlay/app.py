@@ -15,6 +15,7 @@ from . import prices as uex
 from .calibration import Calibrator
 from .config import BASE_DIR, DEBUG_DIR, LOG_PATH, Config
 from .hotkeys import HotkeyListener, foreground_window_title
+from .manifest import Report
 from .matcher import CommodityMatcher
 from .overlay import Overlay
 from .scanner import Scanner
@@ -49,19 +50,20 @@ class App(QObject):
                                uex.HighValueRule(config.high_value_per_scu, config.high_value_total,
                                                  frozenset(str(n).casefold()
                                                            for n in config.always_blink)),
-                               config.overlay_width, config.overlay_font_scale)
+                               config.overlay_width, config.overlay_font_scale,
+                               config.blink_owner)
         self.overlay.moved.connect(self._save_overlay_position)
         self.calibrator = Calibrator()
         self.calibrator.finished.connect(self._calibrated)
         self.scanner = Scanner(config, self._make_matcher(), self.results_ready.emit,
                                self.error_raised.emit, self.snapshot_done.emit,
-                               self.auto_switched.emit)
+                               self.auto_switched.emit, self._game_is_active)
         self.hotkeys = HotkeyListener(config.toggle_key, self.toggle_requested.emit,
                                       self.force_off_requested.emit,
-                                      self.calibrate_requested.emit, self._toggle_allowed)
+                                      self.calibrate_requested.emit, self._game_is_active)
 
         self.toggle_requested.connect(self.toggle)
-        self.force_off_requested.connect(lambda: self.set_scanning(False))
+        self.force_off_requested.connect(lambda: self.set_scanning(False, watch=False))
         self.calibrate_requested.connect(self.calibrate)
         self.results_ready.connect(self._show_results)
         self.auto_switched.connect(self._auto_switch)
@@ -90,14 +92,14 @@ class App(QObject):
 
     # -- scanning ----------------------------------------------------------------
     def toggle(self) -> None:
-        self.set_scanning(not self.is_scanning, watch=True)
+        self.set_scanning(not self.is_scanning)
 
     def _auto_switch(self, session: int, scanning: bool) -> None:
         if session == self._session and scanning != self.is_scanning:
             log.info("Scanner switched %s by itself", "on" if scanning else "off")
             self.set_scanning(scanning)
 
-    def set_scanning(self, scanning: bool, watch: bool = False) -> None:
+    def set_scanning(self, scanning: bool, watch: bool = True) -> None:
         if scanning and self.calibrator.running:
             return
         self.is_scanning = scanning
@@ -106,20 +108,17 @@ class App(QObject):
         self.overlay.set_scanning(scanning)
         self._toggle_action.setChecked(scanning)
 
-    def _show_results(self, session: int, detections: list) -> None:
+    def _show_results(self, session: int, report: Report) -> None:
         if self.is_scanning and session == self._session:
             self.overlay.set_message("")
-            self.overlay.set_results(detections, self._book)
+            self.overlay.set_results(report, self._book)
 
-    def _toggle_allowed(self) -> bool:
-        """Ignore the toggle key while another window (browser, Discord) is active."""
+    def _game_is_active(self) -> bool:
+        """False while another window (browser, Discord) is in front."""
         if not self.config.only_when_game_focused or sys.platform != "win32":
             return True
         title = foreground_window_title()
-        allowed = title.strip().casefold() == self.config.game_window_title.strip().casefold()
-        if not allowed:
-            log.debug("Toggle key ignored; the game is not the active window")
-        return allowed
+        return title.strip().casefold() == self.config.game_window_title.strip().casefold()
 
     def _make_matcher(self) -> CommodityMatcher:
         names = list(self._book.commodities) + uex.local_names()
