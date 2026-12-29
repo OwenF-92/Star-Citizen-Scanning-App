@@ -2,6 +2,14 @@
 
 Reads the cargo list on your Scanning MFD with screen capture and local OCR, then shows each commodity's best UEX sell price and location in a click-through overlay.
 
+![Pressing V starts the scanner, and the overlay shows the value of the cargo on the MFD](docs/scan-demo.gif)
+
+**High-value cargo blinks gold, and illegal cargo gets a skull and crossbones:**
+
+![Overlay with two blinking high-value rows, one marked with a skull](docs/high-value-blink.gif)
+
+*These demos are put together from real game screenshots and the app's own overlay. The cargo and prices in the second one are examples.*
+
 ## Before you use it
 
 The app never opens, reads, injects into or hooks the game process, and it sends no input. That is the low-risk design, but **nobody except CIG can promise that a tool is allowed**. The Star Citizen terms restrict unauthorized third-party software that collects information from the game, and whether screen OCR counts is a question players have asked without a clear public answer that I could find. Check the current terms or ask CIG support, and use it at your own risk.
