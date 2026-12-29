@@ -18,11 +18,15 @@ from rapidfuzz import fuzz
 from .banner import DONE, BannerDetector, RisingEdge, banner_region, mode_regions, monitor_for
 from .change import ChangeDetector
 from .config import Config
-from .manifest import NumberVote, Report, ShipInfo, parse_people, parse_ship
+from .manifest import Report, ShipInfo, ShipVote, is_parts_tab, parse_people, parse_ship
 from .matcher import CommodityMatcher, Detection, group_rows
 from .ocr import OcrEngine, preprocess
+from .panel import Screen, find_screens, search_area, whole_view
 
 log = logging.getLogger(__name__)
+
+
+_NOTHING = np.zeros((200, 480, 3), np.uint8)     # read when there is no MFD in view
 
 
 class ResultTracker:
@@ -35,8 +39,15 @@ class ResultTracker:
     def reset(self) -> None:
         self._seen.clear()
 
+    def _seen_as(self, name: str) -> str:
+        """Goods without a known name can be spelled differently on each read."""
+        return next((old for old, (det, _) in self._seen.items()
+                     if not det.score and fuzz.ratio(old, name) >= 75), name)
+
     def update(self, detections: list[Detection], now: float) -> list[Detection]:
         for det in detections:
+            if not det.score:
+                det = replace(det, name=self._seen_as(det.name))
             old = self._seen.get(det.name)
             if det.scu is None and old and now - old[1] <= self._hold_s:
                 det = replace(det, scu=old[0].scu)
@@ -79,6 +90,10 @@ class Scanner(threading.Thread):
         self._wake = threading.Event()
         self._tracker = ResultTracker(config.hold_results_s)
         self._changes = ChangeDetector()
+        self._mfd_at: dict | None = None    # where the MFD was last seen
+        self._mfd_known = False
+        self._mfd_width = 0
+        self._next_search_at = float("-inf")
         self._ocr: OcrEngine | None = None
         self._start_session()
 
@@ -122,12 +137,15 @@ class Scanner(threading.Thread):
                 if self._snapshot_dir:
                     folder, self._snapshot_dir = self._snapshot_dir, None
                     self._guard(lambda: self._snapshot(screen, folder))
-                if not self._config.capture_region:
+                if not self._config.capture_region and not self._config.track_mfd:
                     self._wake.wait()
+                    continue
+                if not self._game_active():     # never read other windows
+                    self._wake.wait(1.0)
                     continue
                 self._guard(lambda: self._check_hud(screen))
                 if not self._active:
-                    if self._watching and self._config.watch_mfd and self._game_active():
+                    if self._watching and self._config.watch_mfd:
                         self._guard(lambda: self._scan(screen, self._session))
                     # While off, only take a glance now and then, or do nothing at all.
                     glancing = (self._config.watch_mfd or self._config.detect_scanned
@@ -152,7 +170,62 @@ class Scanner(threading.Thread):
             self._on_error(f"Scan failed: {exc}")
 
     def _grab(self, screen) -> np.ndarray:
-        return np.asarray(screen.grab(dict(self._config.capture_region)))[:, :, :3]
+        """The text area of the Scanning MFD, and nothing else on the screen.
+
+        The MFD is found by its colour and shape, and then followed. Only for a
+        ship with a different kind of MFD is the capture box read as it is.
+        """
+        box = self._config.capture_region
+        if not self._config.track_mfd:
+            return np.asarray(screen.grab(dict(box)))[:, :, :3]
+        now = time.monotonic()
+        if not self._mfd_at and now < self._next_search_at:
+            return _NOTHING
+        monitor = self._monitor(screen)
+        area = search_area(self._mfd_at, monitor) if self._mfd_at else whole_view(monitor)
+        wide = np.asarray(screen.grab(area))[:, :, :3]
+        found = self._choose_screen(find_screens(wide, monitor["height"]), wide)
+        if found:
+            found = found.steadied(self._mfd_width)
+            if self._mfd_at and found.width == self._mfd_at["width"]:
+                # The edges are only found to within a pixel or two. Stay put for
+                # such tiny moves, or a still picture would seem to change.
+                left = self._mfd_at["left"] - area["left"]
+                top = self._mfd_at["top"] - area["top"]
+                if abs(found.left - left) <= 4 and abs(found.top - top) <= 4:
+                    found = replace(found, left=left, top=top)
+            text = found.text_area(wide)
+            if text is not None:
+                self._mfd_at = {"left": area["left"] + found.left, "top": area["top"] + found.top,
+                                "width": found.width, "height": found.height}
+                self._mfd_width, self._mfd_known = found.width, True
+                return text
+        if self._mfd_at:                    # lost it: look everywhere, at once
+            self._mfd_at = None
+            return _NOTHING
+        self._next_search_at = now + (1.5 if self._active else 4.0)
+        # A box drawn around one MFD is fine to read. A huge one is not.
+        if box and not self._mfd_known and box["width"] < 0.6 * monitor["height"]:
+            return np.asarray(screen.grab(dict(box)))[:, :, :3]
+        return _NOTHING
+
+    def _monitor(self, screen) -> dict:
+        """The monitor with the capture box, or else the main one."""
+        monitors = screen.monitors[1:]
+        if self._config.capture_region:
+            return monitor_for(self._config.capture_region, monitors)
+        return next((m for m in monitors if m.get("is_primary")), monitors[0])
+
+    def _choose_screen(self, screens: list[Screen], picture: np.ndarray) -> Screen | None:
+        """The MFD on its SCANNING page. While following one, no need to check."""
+        if self._mfd_at and len(screens) == 1:
+            return screens[0]
+        for candidate in reversed(screens):
+            button = candidate.page_button(picture)
+            if button is not None and any(fuzz.partial_ratio("SCANNING", line.text.upper()) >= 75
+                                          for line in self._ocr.read(preprocess(button))):
+                return candidate
+        return None
 
     def _read(self, frame: np.ndarray):
         image = preprocess(frame, self._config.upscale, self._config.threshold_mode)
@@ -166,19 +239,21 @@ class Scanner(threading.Thread):
         self._last_sent: Report | None = None
         self._people: tuple[str, ...] = ()
         self._ship: ShipInfo | None = None
-        self._numbers = NumberVote()
+        self._vote = ShipVote()
+        self._extra_looks = 0
         self._second_size = 3.0
         self._ship_seen_at = self._list_seen_at = float("-inf")
         self._unsettled = False
         self._cargo_seen_at = time.monotonic()
         self._known: set[str] = set()       # cargo already on the MFD
         self._empty_reads = 0
-        self._info_tab = False
+        self._info_tab = self._parts_tab = self._turret = False
 
     def _scan(self, screen, session: int) -> None:
         """Look at the MFD, but run OCR only when there is a reason to."""
         frame = self._grab(screen)
-        detail = self._changes.detail(frame)
+        # The MFD may be a few pixels larger or smaller each time: compare at one size.
+        detail = self._changes.detail(cv2.resize(frame, (480, 240)))
         now = time.monotonic()
         age = now - self._last_read_at
         if self._active:
@@ -209,24 +284,38 @@ class Scanner(threading.Thread):
         """
         rows = group_rows(lines)
         ship = parse_ship(rows)
-        self._info_tab = ship is not None
+        if ship and ship.is_turret:         # not a target: show nothing for it
+            self._ship, self._info_tab, self._parts_tab = None, False, False
+            self._forget_list()
+            self._empty_reads, self._turret = 2, True
+            return
+        self._turret = False
+        self._info_tab, self._parts_tab = ship is not None, False
         keep = self._config.keep_other_tab_s
         if ship:
-            if self._ship and self._ship.same_ship(ship):
-                ship = self._ship.updated_by(ship)
-            else:
-                self._numbers = NumberVote()
+            if not (self._ship and self._ship.same_ship(ship)):
+                self._vote, self._extra_looks = ShipVote(), 0
                 if self._ship:
                     self._forget_list()     # another ship: its cargo is not known yet
-            self._numbers.add(parse_ship(rows), self._config.upscale)
-            if self._active and not self._numbers.complete:  # another look, at a different size each time
+            self._vote.add(ship, self._config.upscale)
+            if self._active and not self._vote.complete and self._extra_looks < 4:
+                self._extra_looks += 1      # look again, at another size
                 self._second_size = 3.0 if self._second_size == 1.5 else 1.5
-                self._numbers.add(parse_ship(group_rows(read_again(self._second_size))),
-                                  self._second_size)
-            self._ship, self._ship_seen_at = self._numbers.apply(ship), now
+                self._vote.add(parse_ship(group_rows(read_again(self._second_size))),
+                               self._second_size)
+            self._ship, self._ship_seen_at = self._vote.result(), now
             if now - self._list_seen_at > keep:
                 self._forget_list()
             self._empty_reads = 0
+            return
+
+        self._parts_tab = is_parts_tab(rows)
+        if self._parts_tab:                 # says nothing about cargo: keep what we have
+            self._empty_reads = 0
+            if now - self._ship_seen_at > keep:
+                self._ship = None
+            if now - self._list_seen_at > keep:
+                self._forget_list()
             return
 
         cargo, people = self.matcher.parse(lines), parse_people(rows)
@@ -247,10 +336,14 @@ class Scanner(threading.Thread):
 
     def _explain_empty(self) -> str:
         """What to tell the player while there is no cargo to show."""
-        if self._info_tab:
+        if self._turret:
+            return " "                      # nothing at all
+        if self._info_tab or self._parts_tab:
             return "Open the CARGO tab to see cargo"
         if self._progress is not None and self._progress < DONE:
             return f"Scanning… {self._progress}%"
+        if self._config.track_mfd and not self._mfd_at and not self._config.capture_region:
+            return "Open the SCANNING page on an MFD"
         if self._people:
             return "No cargo listed"
         if self._scan_finished and self._empty_reads >= 2:
@@ -262,9 +355,7 @@ class Scanner(threading.Thread):
         if now - self._banner_checked_at < self._config.banner_interval_s * 0.9:
             return
         self._banner_checked_at = now
-        if not self._game_active():
-            return
-        monitor = monitor_for(self._config.capture_region, screen.monitors[1:])
+        monitor = self._monitor(screen)
         height = monitor["height"]
 
         def grab(region: dict) -> np.ndarray:
@@ -311,7 +402,7 @@ class Scanner(threading.Thread):
         if self._info_tab and self._ship:
             shown.add(self._ship.owner or self._ship.name)
         if self._active:
-            if shown:
+            if shown or self._parts_tab:
                 self._known |= shown
                 self._cargo_seen_at = now
             elif self._empty_reads >= 2:
@@ -332,7 +423,7 @@ class Scanner(threading.Thread):
 
     def _snapshot(self, screen, folder: Path) -> None:
         """Save what the OCR sees, for tuning the box and thresholds."""
-        if not self._config.capture_region:
+        if not self._config.capture_region and not self._config.track_mfd:
             self._on_snapshot("Set a capture box first (Ctrl+Shift+C)")
             return
         frame = self._grab(screen)

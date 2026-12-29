@@ -40,11 +40,12 @@ py -3.12 -m venv .venv
 ## First use
 
 1. Set Star Citizen to **Borderless Windowed**.
-2. Open the Scanning page on the MFD, then press `Ctrl+Shift+C`.
-3. The screen freezes as a picture. Drag a box around the dark area of the MFD, from just below the INFO / PARTS / CARGO tabs to just above SCANNING. Stay just inside the edge of the screen. If the game keeps hold of your mouse, press `Alt+Tab` first and use **Calibrate capture box** in the tray menu.
-4. Scan a ship. The overlay switches on by itself, and `V` turns it off.
+2. Open the **SCANNING** page on one of your MFDs.
+3. Scan a ship. The overlay switches on by itself, and `V` turns it off.
 
-The box is a fixed area of the screen. Recalibrate after changing ship, resolution, field of view or head position.
+There is nothing to calibrate. The app reads two places only: the centre of the HUD, and the MFD that shows the SCANNING page. It finds that MFD by its colour and shape, and follows it when the cockpit sways. It reads nothing while another window is in front of the game.
+
+**If it can't find the MFD:** some ships may have MFDs with another colour or shape. For those, press `Ctrl+Shift+C` and drag a box around the dark area of the Scanning MFD only. If the game keeps hold of your mouse, press `Alt+Tab` first and use **Calibrate capture box** in the tray menu. With more than one monitor, a box also tells the app which one the game is on.
 
 ## How it starts
 
@@ -60,6 +61,8 @@ What the overlay shows depends on the MFD tab:
 
 - **INFO**: ship, owner, signature, mass and flight mode. The owner flashes cyan. Signature and mass are rounded, and appear once two readings agree.
 - **CARGO**: the cargo with its value, and any passengers by name.
+
+Defence turrets (marked TURRET, or owned by SECURITY) are ignored.
 
 When you switch tabs, the other tab's details stay for 30 seconds, so you can see both together. Until there is cargo to show, the overlay tells you why:
 
@@ -77,7 +80,7 @@ When you switch tabs, the other tab's details stay for 30 seconds, so you can se
 
 If `V` gets out of step with the game (after typing in chat, for example), the checks above put it right. `Alt+V` also stops it watching the MFD, until the next scan or `V`.
 
-The tray icon has the same actions, plus **Move overlay**, **Refresh prices now** and **Save debug snapshot**. Keep the overlay outside the capture box, or it will read its own text.
+The tray icon has the same actions, plus **Move overlay**, **Refresh prices now** and **Save debug snapshot**. Keep the overlay off the MFD and the centre of the HUD.
 
 ## Reading the overlay
 
@@ -108,6 +111,7 @@ Quit the app before editing.
 | `require_cargo_label` | Only read rows starting with `CARGO[n]:` (true) |
 | `ocr_cpu_threads` | CPU threads for OCR (1). 2 reads faster but uses more CPU in total |
 | `threshold_mode` | `none`, `otsu` or `adaptive`. `none` still boosts contrast |
+| `track_mfd` | Find and follow the Scanning MFD (true). `false` always reads the capture box |
 | `match_threshold` | Fuzzy-match strictness, 60 to 100 (82) |
 | `aliases` | Fix names the MFD shortens, e.g. `{"Med Supp": "Medical Supplies"}` |
 | `star_systems` | Only show terminals in these systems, e.g. `["Stanton"]`. Refresh prices after changing it |
@@ -125,16 +129,13 @@ Quit the app before editing.
 
 OCR runs only when the text on the MFD changes, plus a safety re-read every 5 seconds. It uses one low-priority thread, and while the scanner is off it only glances at small parts of the HUD and MFD.
 
-- Keep the capture box to the dark area of the MFD. The tabs and buttons only add text to read.
-- Keep the box a few pixels **inside** the edge of the MFD screen. Then small cockpit shakes don't trigger extra reads.
-- Leave out animated parts of the MFD, because movement triggers extra reads.
 - Turn the scanner off with `V` when you're done.
 - Any always-on-top window can make Windows display a game in a slightly slower way. If you notice a difference, set `show_indicator_when_off` to `false`, so nothing is on screen while the scanner is off.
 
 ## Troubleshooting
 
 - **`V` does nothing:** if the game or launcher runs as administrator, run the overlay as administrator too. If the tray menu can start the scanner but `V` can't, set `only_when_game_focused` to `false`.
-- **Cargo missing or wrong:** choose **Save debug snapshot** while the MFD is showing cargo, then look in the `debug` folder. It holds the raw crop, the processed crop, the OCR text and the matches. Try a tighter box, then `threshold_mode: "adaptive"`, then `aliases`.
+- **Cargo missing or wrong:** choose **Save debug snapshot** while the MFD is showing cargo, then look in the `debug` folder. It holds the raw crop, the processed crop, the OCR text and the matches. Try `threshold_mode: "adaptive"`, then `aliases`.
 - **Prices are slow to load:** `overlay.log` shows how many seconds the download took. Scans never wait for it, and the last saved prices are used meanwhile.
 - **No prices:** see `overlay.log`. The last download is kept in `prices_cache.json` and used if UEX is down.
 
@@ -150,11 +151,13 @@ OCR runs only when the text on the MFD changes, plus a safety re-read every 5 se
 | `sc_overlay/change.py` | Decides whether the text changed, so OCR can be skipped |
 | `sc_overlay/ocr.py` | Image clean-up and RapidOCR |
 | `sc_overlay/matcher.py` | Rows, amounts and fuzzy matching |
+| `sc_overlay/panel.py` | Follows the MFD on the screen |
 | `sc_overlay/manifest.py` | Ship details and passengers |
 | `sc_overlay/prices.py` | UEX download and cache |
 | `sc_overlay/overlay.py` | HUD box |
 | `sc_overlay/skull.py` | Skull and crossbones icon for illegal cargo |
 | `sc_overlay/config.py` | Settings |
+| `ships.json` | Ship names, to correct small misreads |
 | `commodities.json` | Local commodity names, topped up from UEX |
 
 Tests: `pip install pytest`, then `python -m pytest tests`.

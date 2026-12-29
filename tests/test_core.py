@@ -230,7 +230,7 @@ def test_tilted_rows():
     ("INFO PARTS CARGO", []),
     ("INFO PARTS CARGO PITAMBU + 6", []),       # the tab, then a floating label
     ("PITAMBU + 6 CARGO[1]: GOLD 2.00 SCU DECARI POD + 1", [("Gold", 2)]),
-    ("CARGO[1]: UNKNOWN THING 2.00 SCU PITAMBU + 6", []),
+    ("CARGO[1]: UNKNOWN THING 2.00 SCU PITAMBU + 6", [("Unknown Thing", 2)]),
 ])
 def test_only_labelled_rows_count(row, expected):
     lines = [OcrLine(row, 0, 0, 20)]
@@ -362,9 +362,9 @@ INFO_ROWS = ["INFO PARTS CARGO", "DRAKE CUTTER RAMBLER", "EXPEDITION", "DRAKE CU
 def test_ship_info():
     from sc_overlay.manifest import parse_ship, short_number
     ship = parse_ship(INFO_ROWS)
-    assert (ship.name, ship.detail, ship.owner) == ("DRAKE CUTTER RAMBLER", "EXPEDITION", "PICKLERSWIFT")
+    assert (ship.name, ship.role, ship.owner) == ("DRAKE CUTTER RAMBLER", "EXPEDITION", "PICKLERSWIFT")
     assert [short_number(n) for n in ship.signature] == ["1.7K", "6.0K", "5.3K"]
-    assert short_number(ship.mass) == "90K"
+    assert short_number(ship.mass) == "89.7K"
     assert parse_ship(["CARGO[1]: DISTILLED SPIRITS 1.00 SCU"]) is None
 
 
@@ -403,7 +403,7 @@ def test_tabs_are_combined_but_ships_are_not():
 def test_scanned_switches_on_and_reports_an_empty_ship(monkeypatch):
     clock, sent, events = [100.0], [], []
     monkeypatch.setattr(scanner_module.time, "monotonic", lambda: clock[0])
-    s = scanner_module.Scanner(Config(), MATCHER, lambda _, r: sent.append((len(r.cargo), r.note)),
+    s = scanner_module.Scanner(Config(track_mfd=False), MATCHER, lambda _, r: sent.append((len(r.cargo), r.note)),
                                lambda e: None, lambda t: None, lambda _, on: events.append(on))
     s._grab = lambda _: mfd([])
     s._read = lambda _: (None, [])
@@ -432,17 +432,17 @@ def test_progress_is_shown_while_scanning(monkeypatch):
     assert sent == ["Scanning… 30%", "Scanning… 88%"]
 
 
-def test_numbers_need_two_readings_that_agree():
-    from sc_overlay.manifest import NumberVote, ShipInfo
-    vote, ship = NumberVote(), ShipInfo("DRAKE CUTTER", owner="A")
-    vote.add(ShipInfo(signature=(1712, 4963), mass=89890), 2)
-    vote.add(ShipInfo(signature=(1712, 4963), mass=89890), 2)     # the same still picture
-    assert vote.apply(ship).signature == () and not vote.complete
-    vote.add(ShipInfo(signature=(1712, 5983, 5330)), 1.5)
-    assert vote.apply(ship).signature == (1712,)
-    vote.add(ShipInfo(signature=(1712, 5963, 5320), mass=89690), 3)
-    assert vote.complete
-    assert [round(n, -2) for n in vote.apply(ship).signature] == [1700, 6000, 5300]
+def test_ship_vote():
+    from sc_overlay.manifest import ShipInfo, ShipVote
+    vote = ShipVote()
+    vote.add(ShipInfo("DRAKE CUTTER", owner="ELIZABETH2D20", signature=(1712, 4963), mass=89890), 2)
+    vote.add(ShipInfo("DRAKE CUTTER", owner="ELIZABETH2020", signature=(1712, 4963), mass=89890), 2)
+    assert vote.result().signature == () and not vote.complete     # the same still picture
+    vote.add(ShipInfo("DRAKE CUTTER", owner="ELIZABETH2020", signature=(1712, 5983, 5330)), 1.5)
+    assert vote.result().signature == (1712,)
+    vote.add(ShipInfo("DRAKE CUTTER", signature=(1712, 5963, 5320), mass=89690), 3)
+    assert vote.complete and vote.result().owner == "ELIZABETH2020"
+    assert [round(n, -2) for n in vote.result().signature] == [1700, 6000, 5300]
 
 
 @pytest.mark.parametrize("owner, expected", [("PICKLERSWIFT", True), ("", False),
@@ -491,3 +491,117 @@ def test_ship_without_an_owner_is_another_ship():
     assert not owned.same_ship(ship) and not ship.same_ship(owned)
     assert not parse_ship(["OWNER: X", "MASS: 1.0"]).no_owner
     assert not parse_ship(["MASS: 89890.85 T", "MODE: SCM MODE"]).no_owner   # scrolled down
+
+
+# What OCR really read from the MFD in the game
+REAL_INFO = [
+    (["KE CORSAIR", "EXPEOITION", "DRAKE CORSAIR", "UNKNOWN",
+      "SIGNATURE: CN/2/C DAYBREAK X2 2082,3", "MASS: 472038.94T", ": MODE: OUANTUM"],
+     dict(name="DRAKE CORSAIR", role="EXPEDITION", signature=(), mass=472038, mode="QUANTUM", no_owner=True)),
+    (["MEDIUM FREIGHT", "CRUSADER MERCURY", "STARRUNNER", "UNKNOWN",
+      "SIENATURE: H 17608.0 4 0.0 4 0.0", "MASS:724438.69T", "MODE: SCM MODE"],
+     dict(name="CRUSADER MERCURY STAR RUNNER", role="MEDIUM FREIGHT", signature=(17608,), mode="SCM")),
+    (["STEALTH FIGHTER", "ANVINLF7C-S HORNET", "HOST MK II", "UNKNOWN",
+      "SIGHATURE: W 5788.8 4$ 0.0 4> 0.0", "M46S:71199.10T", "MODE: SCM MODE"],
+     dict(name="ANVIL F7C-S HORNET GHOST MK II", role="STEALTH FIGHTER", signature=(5788,), mass=71199)),
+    (["LIGHT FIGHTER", "ANVINL ARROW", "UNKHOWN", "OWNER:ELIZABETH2020",
+      "SIGMATURE: CIR21 RATTLER MISSIE X6 4270,S", ":MASS: 34536.00 LT"],
+     dict(name="ANVIL ARROW", role="LIGHT FIGHTER", owner="ELIZABETH2020", signature=(), mass=34536)),
+    (["AURORA MK I CL", "LIGHT FREIGHT", "RSI AURDRA MKICL", "UNKNOWN", "SIGNATURE: 3150.0 5400.0", "MASS: 29000.0"],
+     dict(name="RSI AURORA MK I CL", role="LIGHT FREIGHT")),
+    (["OTM", "INFO PARTS CARGO", "MEDIUM FREIGHT", "CRUSADER MERCURY", "STAR RUNNER", "UNKNOWN", "MASS: 724438.69 T"],
+     dict(name="CRUSADER MERCURY STAR RUNNER", role="MEDIUM FREIGHT")),
+    (["SENTRY", "OVERSEER ORBITAL", "OWMER: SECURITY", "FACTION: SECURITY"],
+     dict(owner="SECURITY", is_turret=True)),
+    (["TURRET", "BROAD & RABIEE", "OVERSEER ORBITAL", "SENTRY", "SECURITY", "OWMER: SEURITY",
+      "FACTION: SECURITY", "SIGNATURE: 1516172.38 5291.6 1427.9"], dict(is_turret=True)),
+    (["LIGHT FIGHTER", "ANVIL ARROW", "UNKNOWN", "MASS: 34536.00"], dict(is_turret=False)),
+]
+
+
+@pytest.mark.parametrize("rows, expected", REAL_INFO)
+def test_real_info_tabs(rows, expected):
+    from sc_overlay.manifest import parse_ship
+    ship = parse_ship(rows)
+    assert {key: getattr(ship, key) for key in expected} == expected
+
+
+@pytest.mark.parametrize("text", ["UNKNOWN", "UNKNG", "UNKHOWN", "UNKNOAN", "UNIKNOWN"])
+def test_misread_unknown_is_not_a_faction(text):
+    from sc_overlay.manifest import parse_ship
+    assert parse_ship(["LIGHT FIGHTER", "ANVIL ARROW", text, "MASS: 34536.00"]).faction == ""
+
+
+def test_parts_tab():
+    from sc_overlay.manifest import is_parts_tab, parse_ship
+    rows = ["COOLER: MIL/3/A BLIZZARD", "SHELO:CN/2/D RPEL", "WEAPONGUN: MBA CANNON X2"]
+    assert is_parts_tab(rows) and parse_ship(rows) is None
+    assert not is_parts_tab(["CARGO[1]: GOLD 1.00 SCU"]) and not is_parts_tab(INFO_ROWS)
+
+
+@pytest.mark.parametrize("row", ["CARGO[1]: MEDGEL 3.00 MSCU", "CAR0011: MEDGEL 3.00 MSCU",
+                                 "CARB011:MEDGEL3.00 MSCU IR-9955-W1"])
+def test_goods_outside_the_commodity_list(row):
+    assert [(d.name, round(d.scu, 6)) for d in MATCHER.parse([OcrLine(row, 0, 0, 20)])] == [("Medgel", 0.003)]
+
+
+def test_unknown_goods_are_not_listed_twice():
+    t = ResultTracker(4)
+    t.update([Detection("Medgel", 0.003, 0)], 0)
+    assert [d.name for d in t.update([Detection("Meogel", 0.003, 0)], 1)] == ["Medgel"]
+
+
+def test_panel_is_followed():
+    from sc_overlay.panel import find_screens
+    def cockpit(dx, dy):
+        image = np.full((590, 830, 3), (90, 110, 120), np.uint8)
+        outline = np.array([[60, 0], [470, 45], [536, 210], [480, 329], [70, 270], [0, 150]]) + (150 + dx, 130 + dy)
+        cv2.fillPoly(image, [outline], (60, 12, 16))
+        cv2.putText(image, "GOLD", (260 + dx, 270 + dy), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+        cv2.putText(image, "POWER", (700 + dx, 200 + dy), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        return image
+    def text(image):
+        found, = find_screens(image, 1440)
+        return found.text_area(image)
+
+    still, swayed = text(cockpit(0, 0)), text(cockpit(-90, 60))
+    assert still.shape == swayed.shape and np.abs(still.astype(int) - swayed).mean() < 2
+    assert still[:, :, 2].max() < 200                       # the white button is gone
+    assert find_screens(np.full((590, 830, 3), 100, np.uint8), 1440) == []
+
+
+def test_turrets_are_never_shown():
+    s = scanner_module.Scanner(Config(), MATCHER, lambda *_: None, lambda e: None, lambda t: None)
+
+    def read(*rows):
+        s._understand([OcrLine(r, 0, i * 40, 20) for i, r in enumerate(rows)], 0)
+
+    read(*INFO_ROWS)
+    assert s._ship
+    read("TURRET", "BROAD & RABIEE", "OVERSEER ORBITAL", "SENTRY", "SECURITY", "OWNER: SECURITY")
+    assert s._ship is None and not s._info_tab and s._last_read == []
+    assert s._explain_empty() == " "
+
+
+def test_reads_only_the_scanning_mfd(monkeypatch):
+    """A whole screen full of text, no capture box, and a second MFD."""
+    s = scanner_module.Scanner(Config(), MATCHER, lambda *_: None, lambda e: None, lambda t: None)
+    outline = np.array([[60, 0], [470, 45], [536, 210], [480, 329], [70, 270], [0, 150]])
+    picture = np.full((1440, 3440, 3), (90, 110, 120), np.uint8)
+    for left in (850, 2052):
+        cv2.fillPoly(picture, [outline + (left, 907)], (60, 12, 16))
+    cv2.putText(picture, "OWNER: JUNK", (300, 800), cv2.FONT_HERSHEY_SIMPLEX, 2, (255, 255, 255), 3)
+
+    class FakeScreen:
+        monitors = [None, {"left": 0, "top": 0, "width": 3440, "height": 1440}]
+
+        def grab(self, a):
+            return picture[a["top"]:a["top"] + a["height"], a["left"]:a["left"] + a["width"]]
+
+    pages = iter(["SCANNING"])          # the right-hand MFD is asked first
+    s._ocr = type("Ocr", (), {"read": lambda _, im: [OcrLine(next(pages), 0, 0, 20)]})()
+    first = s._grab(FakeScreen())
+    assert abs(s._mfd_at["left"] - 2052) <= 4 and first.max() < 200
+    assert all(np.array_equal(first, s._grab(FakeScreen())) for _ in range(5))  # steady
+    picture[:] = 100                    # looking away
+    assert s._grab(FakeScreen()).max() == 0

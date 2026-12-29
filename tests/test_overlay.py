@@ -102,10 +102,10 @@ def test_ship_and_passengers_are_shown():
     from PyQt6.QtWidgets import QLabel
     overlay = Overlay(10, 10, 0.8, True, 1)
     overlay.set_scanning(True)
-    ship = ShipInfo("DRAKE CUTTER RAMBLER", "EXPEDITION", "SOMEONE", (1712, 5983, 5330), 89890)
+    ship = ShipInfo("DRAKE CUTTER RAMBLER", "EXPEDITION", "", "SOMEONE", (1712, 5983, 5330), 89890)
     overlay.set_results(Report([], ("A B", "C D"), ship, "No cargo listed"), PriceBook())
     texts = [label.text() for label in overlay._results.findChildren(QLabel)]
-    for text in ("DRAKE CUTTER RAMBLER", "SOMEONE", "1.7K  ·  6.0K  ·  5.3K", "90K T",
+    for text in ("DRAKE CUTTER RAMBLER", "SOMEONE", "1.7K  ·  6.0K  ·  5.3K", "89.9K T",
                  "2 PASSENGERS ON BOARD", "A B", "No cargo listed"):
         assert text in texts
 
@@ -117,3 +117,12 @@ def test_owner_flashes():
         overlay.set_results(Report(ship=ShipInfo("DRAKE CUTTER", owner=owner)), PriceBook())
         assert len(overlay._blinking) == flashes
         assert overlay._blink_timer.isActive() == bool(flashes)
+
+
+def test_small_and_unlisted_goods():
+    from PyQt6.QtWidgets import QLabel
+    overlay = Overlay(10, 10, 0.8, True, 1)
+    overlay.set_scanning(True)
+    overlay.set_results(Report([Detection("Medgel", 0.003, 0)]), PriceBook(fetched_at=1))
+    texts = [label.text() for label in overlay._results.findChildren(QLabel)]
+    assert "Medgel  ·  3 mSCU" in texts and "Not sold as a commodity" in texts

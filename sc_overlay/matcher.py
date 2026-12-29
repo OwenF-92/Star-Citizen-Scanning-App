@@ -15,7 +15,8 @@ _FOLD = str.maketrans({"0": "o", "1": "l", "i": "l", "|": "l", "5": "s", "8": "b
 # The MFD shows rows like "CARGO[1]: DISTILLED SPIRITS 1.00 SCU".
 # The bracketed index comes back as "CARGOLII:", "CARGOI11:" and so on.
 # The index must be there: the "CARGO" tab above the list has none.
-_PREFIX = re.compile(r"\b[CG]AR[CG][O0Q]\s?[\[\](){}|\dLIli]{1,6}\s*[:;.]?", re.IGNORECASE)
+_PREFIX = re.compile(r"\b[CG]AR[CG][O0Q]\s?[\[\](){}|\dLIli]{1,6}\s*[:;.]?"
+                     r"|\b[CG][A4][RB][CGB0O68][\[\](){}|\dLIliO0QDC]{1,7}\s*[:;]", re.IGNORECASE)
 
 # Zeros are often read as the letter O, and ones as I or l.
 _D = r"[\dOoIl|]"
@@ -34,7 +35,7 @@ _MAX_WORDS = 5
 class Detection:
     name: str
     scu: float | None   # None when no quantity could be read
-    score: float
+    score: float        # 0 for goods that are not in the commodity list
 
 
 def fold(text: str) -> str:
@@ -94,7 +95,14 @@ class CommodityMatcher:
         for label, end in zip(labels, ends):
             entry = _join_decimals(row[label.end():end])
             amount = _SCU.search(entry)
-            found += self.parse_row(entry[:amount.end()] if amount else entry)[:1]
+            known = self.parse_row(entry[:amount.end()] if amount else entry)[:1]
+            if not known and amount:
+                # Not a UEX commodity (such as medgel), but it is on board.
+                name = " ".join(re.sub(r"[^\w' -]", " ", entry[:amount.start()]).split())
+                if sum(ch.isalpha() for ch in name) >= 3:
+                    scu = _to_number(amount[1], amount[2]) * _UNIT_FACTOR[amount[3].lower()]
+                    known = [Detection(name.title(), scu, 0)]
+            found += known
         return found
 
     def parse_row(self, text: str) -> list[Detection]:

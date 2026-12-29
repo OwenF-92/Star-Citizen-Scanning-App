@@ -25,6 +25,8 @@ class Config:
     # MFD box in physical screen pixels: {"top", "left", "width", "height"}
     capture_region: dict | None = None
 
+    track_mfd: bool = True      # follow the MFD when the cockpit sways
+
     # Hotkeys
     toggle_key: str = "v"
     only_when_game_focused: bool = True

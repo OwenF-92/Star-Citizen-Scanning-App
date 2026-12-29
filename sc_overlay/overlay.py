@@ -19,7 +19,9 @@ _GREEN, _RED, _AMBER = "#58d68d", "#ff6b6b", "#ffc857"
 
 
 def format_scu(scu: float) -> str:
-    return f"{scu:,.2f}".rstrip("0").rstrip(".")
+    if 0 < scu < 0.01:
+        return f"{scu * 1000:g} mSCU"
+    return f"{scu:,.2f}".rstrip("0").rstrip(".") + " SCU"
 
 
 class Overlay(QWidget):
@@ -99,7 +101,7 @@ class Overlay(QWidget):
             self._add_ship(report.ship)
         if report.people:
             self._add_people(report.people)
-        if not detections:
+        if not detections and report.note != " ":
             self._add_result(self._label(report.note or "No cargo recognised yet", _DIM, 12))
         total, incomplete = 0.0, False
         for det in detections:
@@ -109,14 +111,15 @@ class Overlay(QWidget):
             total += value or 0
             incomplete |= value is None
 
-            title = det.name + (f"  ·  {format_scu(det.scu)} SCU" if det.scu is not None else "")
+            title = det.name + (f"  ·  {format_scu(det.scu)}" if det.scu is not None else "")
             high = self._high_value.matches(info, det.scu)
             colour = _GOLD if high else _RED if info.illegal else _TEXT
             self._add_row(self._label(title, colour, 13, bold=True, wrap=True),
                           self._label(_worth(best, det.scu), _GOLD if high else _GREEN, 13, bold=True),
                           illegal=info.illegal, blink=_GOLD_FILL if high else "")
             if not best:
-                reason = "No sell price reported" if prices.has_prices else "Prices not loaded"
+                reason = ("Prices not loaded" if not prices.has_prices
+                          else "No sell price reported" if det.score else "Not sold as a commodity")
                 self._add_row(self._label(reason, _DIM, 11), None)
             for i, offer in enumerate(info.offers[:self._locations_shown]):
                 self._add_row(self._label(offer.location, _DIM, 11, wrap=True),
@@ -137,8 +140,8 @@ class Overlay(QWidget):
         """The INFO tab: ship, owner, signature and mass."""
         if ship.name:
             self._add_result(self._label(ship.name, _CYAN, 14, bold=True, wrap=True))
-        if ship.detail:
-            self._add_result(self._label(ship.detail, _DIM, 11, wrap=True))
+        if ship.role:
+            self._add_result(self._label(ship.role, _DIM, 11, wrap=True))
         if ship.owner:
             flash = ship.has_owner and self._blink_owner
             self._add_row(self._label("OWNER", _TEXT if flash else _DIM, 12, bold=True),
@@ -147,7 +150,8 @@ class Overlay(QWidget):
         elif ship.no_owner:
             self._add_row(self._label("OWNER", _DIM, 11, bold=True),
                           self._label("none listed", _DIM, 12))
-        facts = (("SIGNATURE", "  ·  ".join(short_number(n) for n in ship.signature if n)),
+        facts = (("FACTION", ship.faction),
+                 ("SIGNATURE", "  ·  ".join(short_number(n) for n in ship.signature if n)),
                  ("MASS", f"{short_number(ship.mass)} T" if ship.mass else ""),
                  ("MODE", ship.mode))
         for title, value in facts:

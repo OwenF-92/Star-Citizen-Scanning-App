@@ -79,8 +79,7 @@ class App(QObject):
     def start(self) -> None:
         self.scanner.start()
         self.hotkeys.start()
-        if not self.config.capture_region:
-            self.overlay.set_message(_NEEDS_BOX)
+        self.overlay.set_message(self._box_message())
         if self._book.age_minutes >= self.config.price_refresh_minutes:
             self.refresh_prices()
         self._price_timer.start(self.config.price_refresh_minutes * 60_000)
@@ -104,9 +103,13 @@ class App(QObject):
             return
         self.is_scanning = scanning
         self._session = self.scanner.set_active(scanning, watch)
-        self.overlay.set_message("" if self.config.capture_region else _NEEDS_BOX)
+        self.overlay.set_message(self._box_message())
         self.overlay.set_scanning(scanning)
         self._toggle_action.setChecked(scanning)
+
+    def _box_message(self) -> str:
+        """A capture box is only needed when the app may not find the MFD itself."""
+        return "" if self.config.capture_region or self.config.track_mfd else _NEEDS_BOX
 
     def _show_results(self, session: int, report: Report) -> None:
         if self.is_scanning and session == self._session:
