@@ -15,11 +15,12 @@ _FOLD = str.maketrans({"0": "o", "1": "l", "i": "l", "|": "l", "5": "s", "8": "b
 # The MFD shows rows like "CARGO[1]: DISTILLED SPIRITS 1.00 SCU".
 # The bracketed index comes back as "CARGOLII:", "CARGOI11:" and so on.
 # The index must be there: the "CARGO" tab above the list has none.
-_PREFIX = re.compile(r"\b[CG]AR[CG][O0Q]\s?[\[\](){}|\dLIli]{1,6}\s*[:;.]?"
-                     r"|\b[CG][A4][RB][CGB0O68][\[\](){}|\dLIliO0QDC]{1,7}\s*[:;]", re.IGNORECASE)
+_PREFIX = re.compile(r"\b[CG]AR[CG][O0Q]\s?[\[\](){}|】\dLIliJj]{1,6}\s*[:;.]?"
+                     r"|\b[CG][A4][RB][CGB0O68][\[\](){}|】\dLIliJjO0QDC]{1,7}\s*[:;]", re.IGNORECASE)
 
-# Zeros are often read as the letter O, and ones as I or l.
-_D = r"[\dOoIl|]"
+# In this font, digits are often read as letters: 0 as O, 1 as I or l, 5 as S,
+# and 6 as B or G.
+_D = r"[\dOoIl|SBG]"
 _AMOUNT = (rf"((?:\d|(?<![A-Za-z0-9])[OIl|]){_D}*(?:,{_D}{{3}})*)"   # whole part
            rf"(?:\s?[.,]\s?({_D}{{1,3}}))?")                 # decimals
 _SCU = re.compile(rf"(?<![\d.,]){_AMOUNT}\s*([cmuµμ]?)[S5][CG]U(?![A-Za-z])", re.IGNORECASE)
@@ -46,7 +47,8 @@ def fold(text: str) -> str:
 
 def _digits(text: str) -> str:
     return text.translate(str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1",
-                                         "i": "1", "L": "1", "|": "1", ",": None}))
+                                         "i": "1", "L": "1", "|": "1", ",": None,
+                                         "S": "5", "s": "5", "B": "6", "b": "6", "G": "6", "g": "6"}))
 
 
 def _to_number(whole: str, decimals: str | None) -> float:
@@ -165,6 +167,18 @@ class CommodityMatcher:
         if len(key) <= 7:
             return max(self._threshold, 85)
         return self._threshold
+
+
+def cargo_numbers(rows: list[str]) -> set[int]:
+    """The n of every "CARGO[n]:" label. Gaps mean that part of the list is not
+    on the screen."""
+    numbers = set()
+    for row in rows:
+        for label in _PREFIX.finditer(row):
+            inside = re.search(r"[\[\](){}|IlLi1】]\s*(\d{1,2})\s*[\[\](){}|IlLiJj1】]\s*[:;.]?\s*$", label[0])
+            if inside:
+                numbers.add(int(inside[1]))
+    return numbers
 
 
 def _join_decimals(text: str) -> str:

@@ -55,12 +55,18 @@ The scanner switches on by itself, even if you never press `V`. While the game i
 - **A scan:** the percentage, or the word `SCANNED`, in the middle of the HUD.
 - **The MFD:** a different ship, cargo or passenger on the Scanning MFD. This works even when glare hides the HUD.
 
-It switches off with `V`, or after 2 minutes with nothing to show.
+**A find stays up.** Once cargo or passengers are on the overlay, they stay there when the MFD goes blank or the game scans something empty. The bottom line then says so. They are replaced by:
+
+- other cargo or passengers, at once
+- another ship without any, after it has been in view for 15 seconds
+- `V`, which clears the overlay
+
+With nothing to show, the scanner switches off after 2 minutes.
 
 What the overlay shows depends on the MFD tab:
 
 - **INFO**: ship, owner, signature, mass and flight mode. The owner flashes cyan. Signature and mass are rounded, and appear once two readings agree.
-- **CARGO**: the cargo with its value, and any passengers by name.
+- **CARGO**: the cargo with its value, and any passengers by name. Vehicles in the hold are listed separately. If the list is longer than the screen, the overlay tells you to scroll the MFD down, and adds what you scroll past.
 
 Defence turrets (marked TURRET, or owned by SECURITY) are ignored.
 
@@ -90,6 +96,7 @@ The tray icon has the same actions, plus **Move overlay**, **Refresh prices now*
 - A blinking gold row is high-value cargo: 10,000+ aUEC per SCU, or 100,000+ aUEC for the whole amount. The skull still marks illegal goods.
 - Contracted (mission) cargo is not told apart yet, so it can be counted and can blink, even though you may not be able to sell it.
 - The MFD shows amounts with two decimals. If OCR loses the small dot, the app puts it back.
+- Raw ore uses UEX's separate raw prices. Prices that nobody has reported for two months or more are marked with their age.
 - Prices are player reports from UEX. The best price does not mean the terminal currently wants that much cargo.
 
 ## Settings (`config.json`, created on first run)
@@ -107,6 +114,7 @@ Quit the app before editing.
 | `watch_mfd` | Start when something new shows up on the MFD (true) |
 | `watch_interval_s` | Shortest time between OCR reads while off (5) |
 | `detect_scan_mode` | Start when the angle or signal strength is shown (true) |
+| `keep_cargo_s` | How long a target without cargo must be in view before it replaces your last find (15) |
 | `idle_off_s` | Switch off after this long without cargo (120) |
 | `require_cargo_label` | Only read rows starting with `CARGO[n]:` (true) |
 | `ocr_cpu_threads` | CPU threads for OCR (1). 2 reads faster but uses more CPU in total |

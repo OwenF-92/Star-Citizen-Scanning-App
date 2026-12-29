@@ -19,6 +19,7 @@ log = logging.getLogger(__name__)
 _INDEX = r"[\[\](){}|\dLIliJj]"    # how OCR sees "[1]"
 _PASSENGER = re.compile(
     rf"(?:PASSENGER{_INDEX}{{3,4}}\s*[:;.]?|\b[A-Z]*[GB]?ER{_INDEX}{{2,5}}\s*[:;])\s*(.+)")
+_DECEASED = re.compile(r"\s*\W?[IL|]?\s*D[EF]C[EF]AS[EF]D\s*[\W\dA-Z]?\s*$")
 _DECIMAL = re.compile(r"([\dOSGILB]{2,})[.,][\dOSGILB]")
 # Signatures have one decimal. "100.00%" also turns up in that row, and is not one.
 _SIGNATURE = re.compile(r"([\dOSGILB]{2,})[.,][\dOSGILB](?![\dOSGILB%])")
@@ -72,6 +73,8 @@ class Report:
     people: tuple[str, ...] = ()
     ship: ShipInfo | None = None
     note: str = ""
+    hidden: int = 0                     # rows of the list not seen yet
+    status: str = ""                    # set when this is kept from an earlier moment
 
 
 class ShipVote:
@@ -131,8 +134,16 @@ def parse_people(rows: list[str]) -> tuple[str, ...]:
         match = _PASSENGER.search(row.upper())
         if match:
             name = re.sub(r"\s*[\"“”]([^\"“”]+)[\"“”]\s*", r' "\1" ', match[1])
-            names.append(" ".join(name.split()))
+            name, dead = _DECEASED.subn("", name)
+            vehicle = _find_ship(name)
+            name = vehicle[0] if vehicle else " ".join(name.split())
+            names.append(name + (" (DECEASED)" if dead else ""))
     return tuple(names)
+
+
+def is_vehicle(name: str) -> bool:
+    """The game also lists vehicles in the hold as passengers, e.g. ARGO ATLS GEO."""
+    return _find_ship(name.replace(" (DECEASED)", "")) is not None
 
 
 def is_parts_tab(rows: list[str]) -> bool:

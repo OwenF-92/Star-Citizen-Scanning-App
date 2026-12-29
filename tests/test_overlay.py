@@ -125,4 +125,16 @@ def test_small_and_unlisted_goods():
     overlay.set_scanning(True)
     overlay.set_results(Report([Detection("Medgel", 0.003, 0)]), PriceBook(fetched_at=1))
     texts = [label.text() for label in overlay._results.findChildren(QLabel)]
-    assert "Medgel  ·  3 mSCU" in texts and "Not sold as a commodity" in texts
+    assert "Medgel  ·  3 mSCU" in texts and "not a commodity" in texts
+
+
+def test_vehicles_deceased_and_hidden_rows():
+    from PyQt6.QtWidgets import QLabel
+    overlay = Overlay(10, 10, 0.8, True, 1)
+    overlay.set_scanning(True)
+    people = ("ARGO ATLS GEO (DECEASED)", "LENNARD FRANCISCO")
+    overlay.set_results(Report([Detection("Gold", 1, 100)], people, hidden=2), PriceBook(fetched_at=1))
+    texts = [label.text() for label in overlay._results.findChildren(QLabel)]
+    for text in ("1 PASSENGER ON BOARD", "1 VEHICLE ON BOARD", "ARGO ATLS GEO (DECEASED)", "no price",
+                 "2 more on the list: scroll the MFD down"):
+        assert text in texts

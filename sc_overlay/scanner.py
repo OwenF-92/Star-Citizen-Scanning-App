@@ -19,7 +19,7 @@ from .banner import DONE, BannerDetector, RisingEdge, banner_region, mode_region
 from .change import ChangeDetector
 from .config import Config
 from .manifest import Report, ShipInfo, ShipVote, is_parts_tab, parse_people, parse_ship
-from .matcher import CommodityMatcher, Detection, group_rows
+from .matcher import CommodityMatcher, Detection, cargo_numbers, group_rows
 from .ocr import OcrEngine, preprocess
 from .panel import VARIANTS, Screen, find_screens, search_area, whole_view
 
@@ -56,6 +56,114 @@ class ResultTracker:
         return [det for det, _ in self._seen.values()]
 
 
+class CargoList:
+    """The whole cargo list, put together from what is visible of it.
+
+    A long list has to be scrolled on the MFD. Rows that scrolled away are kept
+    as long as the visible part still belongs to the same list. Amounts are the
+    most common of the last few readings.
+    """
+
+    def __init__(self) -> None:
+        self._rows: dict[str, tuple[Detection, list[float], int]] = {}
+        self._numbers: set[int] = set()
+
+    def update(self, visible: list[Detection], numbers: set[int]) -> None:
+        names = {self._same_row(d).name for d in visible}
+        if self._rows and names and not names & self._rows.keys():
+            self.__init__()                 # another list
+        self._numbers |= numbers
+        everything_visible = numbers and max(self._numbers) == len(numbers)
+        for name in list(self._rows):
+            # Gone, or a name that was misread once.
+            if name not in names and (everything_visible or self._rows[name][2] < 2):
+                del self._rows[name]
+        for det in map(self._same_row, visible):
+            _, amounts, seen = self._rows.get(det.name, (det, [], 0))
+            if det.scu is not None:
+                amounts = (amounts + [det.scu])[-5:]
+            self._rows[det.name] = (det, amounts, seen + 1)
+
+    def _same_row(self, det: Detection) -> Detection:
+        """Goods without a known name can be spelled differently on each read."""
+        if det.score:
+            return det
+        return next((replace(det, name=old) for old in self._rows
+                     if fuzz.ratio(old, det.name) >= 75), det)
+
+    def rows(self) -> list[Detection]:
+        return [replace(det, scu=max(reversed(amounts), key=amounts.count, default=None))
+                for det, amounts, _ in self._rows.values()]
+
+    def is_new(self, visible: list[Detection]) -> bool:
+        """True if a row is new, or its amount could not be read yet."""
+        return any(d.name not in self._rows or not self._rows[d.name][1] for d in visible)
+
+    @property
+    def hidden(self) -> int:
+        """How many rows have not been on the screen yet."""
+        return max(self._numbers, default=0) - len(self._numbers)
+
+
+class FindKeeper:
+    """Keeps the last cargo or passengers on the overlay.
+
+    The MFD goes blank when you turn away, and the game also scans things with
+    nothing on them. Neither may wipe a find. It is replaced by:
+    - other cargo or passengers, at once;
+    - a target without any, once that has been in view for a while.
+    """
+
+    def __init__(self, wait_s: float) -> None:
+        self._wait_s = wait_s
+        self._find: Report | None = None
+        self._other_since: float | None = None      # when an emptier target came into view
+        self._other_seen_at = 0.0
+
+    @property
+    def holding(self) -> bool:
+        return self._find is not None
+
+    def update(self, live: Report, scanned: bool, now: float) -> Report:
+        """What to show, given what the MFD shows. scanned: the HUD says SCANNED."""
+        if live.cargo or live.people:
+            if live.ship is None and self._find and self._same_list(live):
+                live = replace(live, ship=self._find.ship)
+            self._find, self._other_since = live, None
+            return live
+        if self._find is None:
+            return live
+
+        known = self._find.ship
+        other_ship = live.ship is not None and not (known and known.same_ship(live.ship))
+        if live.ship and not other_ship:
+            return replace(self._find, ship=live.ship, status="")   # its INFO tab
+        if other_ship or (scanned and live.ship is None):
+            if self._other_since is None:
+                self._other_since = now
+            self._other_seen_at = now
+            if now - self._other_since >= self._wait_s:
+                self._find = self._other_since = None
+                return live
+        elif now - self._other_seen_at > 3:         # shorter gaps are misreads
+            self._other_since = None
+
+        if other_ship:
+            status = f"New target: {live.ship.name or 'unknown'}"
+        elif live.note.startswith("Scanning"):
+            status = live.note
+        elif scanned:
+            status = "Latest scan: no cargo listed"
+        else:
+            status = "Kept from your last scan"
+        return replace(self._find, status=status)
+
+    def _same_list(self, live: Report) -> bool:
+        def names(report: Report) -> set[str]:
+            return {d.name for d in report.cargo} | set(report.people)
+        return bool(names(live) & names(self._find))
+
+
 class Scanner(threading.Thread):
     """Results and errors are delivered through callbacks on this thread."""
 
@@ -90,6 +198,7 @@ class Scanner(threading.Thread):
         self._wake = threading.Event()
         self._tracker = ResultTracker(config.hold_results_s)
         self._changes = ChangeDetector()
+        self._keeper = FindKeeper(config.keep_cargo_s)
         self._mfd_at: dict | None = None    # where the MFD was last seen
         self._mfd_known = False
         self._blind = False                 # no MFD in view
@@ -160,6 +269,7 @@ class Scanner(threading.Thread):
                 if session != last_session:
                     last_session = session
                     self._start_session()
+                    self._keeper = FindKeeper(self._config.keep_cargo_s)
                     # Switched on by SCANNED itself, or by hand (then not finished yet).
                     self._scan_finished = time.monotonic() - self._scanned_at < 3
                 self._guard(lambda: self._scan(screen, session))
@@ -268,6 +378,7 @@ class Scanner(threading.Thread):
         self._last_read_at = float("-inf")
         self._last_sent: Report | None = None
         self._people: tuple[str, ...] = ()
+        self._cargo = CargoList()
         self._ship: ShipInfo | None = None
         self._vote = ShipVote()
         self._extra_looks = 0
@@ -301,7 +412,13 @@ class Scanner(threading.Thread):
         cargo = self._tracker.update(self._last_read, now)
         # A row that was there a moment ago is missing: read again soon.
         self._unsettled = len(cargo) > len(self._last_read) or self._empty_reads == 1
-        report = Report(cargo, self._people, self._ship, "" if cargo else self._explain_empty())
+        if self._empty_reads:
+            cargo = []                      # gone from the MFD; the keeper remembers it whole
+        report = Report(cargo, () if self._empty_reads else self._people, self._ship, "" if cargo else self._explain_empty(),
+                        self._cargo.hidden if cargo else 0)
+        if self._active:
+            scanned = self._progress == DONE and not self._turret
+            report = self._keeper.update(report, scanned, now)
         if report != self._last_sent and self._active and session == self._session:
             self._last_sent = report
             self._on_results(session, report)
@@ -354,7 +471,16 @@ class Scanner(threading.Thread):
         after = {d.name for d in cargo} | set(people)
         if now - self._ship_seen_at > keep or (before and after and not before & after):
             self._ship = None               # too old, or a different ship's list
-        self._last_read = cargo
+        if cargo:
+            new = self._cargo.is_new(cargo)
+            self._cargo.update(cargo, cargo_numbers(rows))
+            if new and self._active:        # look again at another size, to be sure
+                again = read_again(1.5)
+                if again:
+                    self._cargo.update(self.matcher.parse(again), cargo_numbers(group_rows(again)))
+        elif self._empty_reads != 1:        # one empty read may be a misread
+            self._cargo = CargoList()
+        self._last_read = self._cargo.rows() if cargo else []
         if people or self._empty_reads != 1:    # one empty read may be a misread
             self._people = people
         if after:
@@ -362,6 +488,7 @@ class Scanner(threading.Thread):
 
     def _forget_list(self) -> None:
         self._last_read, self._people = [], ()
+        self._cargo = CargoList()
         self._tracker.reset()
 
     def _explain_empty(self) -> str:
@@ -437,7 +564,8 @@ class Scanner(threading.Thread):
                 self._cargo_seen_at = now
             elif self._empty_reads >= 2:
                 self._known = set()
-            if now - self._cargo_seen_at >= self._config.idle_off_s:
+            if (now - self._cargo_seen_at >= self._config.idle_off_s
+                    and not self._keeper.holding):
                 self._on_auto_switch(session, False)
             return
         # While off: is anything there that was not there before? Compared

@@ -187,6 +187,7 @@ def test_ocr_runs_only_when_needed(monkeypatch):
     s = scanner_module.Scanner(Config(), MATCHER, lambda _, r: sent.append([d.name for d in r.cargo]),
                                lambda e: None, lambda t: None)
     s._session, s._active = 1, True
+    s._ocr = type('Ocr', (), {'read': lambda _, im: []})()
     s._grab = lambda _: frame[0]
 
     def read(_):
@@ -242,6 +243,7 @@ def test_self_correction(monkeypatch):
     monkeypatch.setattr(scanner_module.time, "monotonic", lambda: clock[0])
     s = scanner_module.Scanner(Config(), MATCHER, lambda *_: None, lambda e: None,
                                lambda t: None, lambda _, on: events.append(on))
+    s._ocr = type('Ocr', (), {'read': lambda _, im: []})()
     s._grab = lambda _: mfd(text[0])
     s._read = lambda _: (None, [OcrLine(t, 0, i * 40, 20) for i, t in enumerate(text[0])])
 
@@ -268,6 +270,7 @@ def test_self_correction(monkeypatch):
     events.clear()
     s.set_active(True)
     s._start_session()
+    s._keeper = scanner_module.FindKeeper(15)
     text[0] = []
     run(110)
     assert events == []
@@ -280,7 +283,9 @@ def test_fetch_is_parallel_and_reuses_terminals(tmp_path, monkeypatch):
     calls = []
     data = {"commodities_prices_all": [{"commodity_name": "Gold", "id_terminal": 1,
                                         "terminal_name": "TDD", "price_sell": 7000}],
-            "commodities": [{"name": "Gold", "is_illegal": 0}],
+            "commodities": [{"name": "Gold", "is_illegal": 0}, {"name": "Tin (Ore)", "is_illegal": 0}],
+            "commodities_raw_prices_all": [{"commodity_name": "Tin (Ore)", "id_terminal": 1,
+                                            "terminal_name": "Pyro Gateway (Stanton)", "price_sell": 1200}],
             "terminals": [{"id": 1, "star_system_name": "Stanton", "is_available_live": 1}]}
 
     def get(base, resource):
@@ -296,6 +301,8 @@ def test_fetch_is_parallel_and_reuses_terminals(tmp_path, monkeypatch):
     book = prices.fetch(["good"], terminals_path=path)
     assert time.monotonic() - started < 0.6         # 0.9 s if done one by one
     assert book.get("Gold").offers[0].location == "TDD (Stanton)"
+
+    assert book.get("Tin (Ore)").offers[0].location == "Pyro Gateway (Stanton)"
 
     calls.clear()
     book = prices.fetch(["bad", "good"], ["Stanton"], path)     # falls back to host two
@@ -634,3 +641,110 @@ def test_mfd_is_kept_when_glare_hides_its_edges():
     picture[:] = (255, 200, 0)
     s._grab(FakeScreen())
     assert s._mfd_at == place and not s._blind
+
+
+# The MOLE's cargo list, as OCR read it at two sizes
+MOLE = ["PASSENGERLIJ:ARGOATLS GEO (DECEASEDJ", "CARG0I21:0URATITE(RAW)9.79SCU", "CARGOI51:TIN(ORE)4.03SCU",
+        "CARGOI11:LARANITE(RAW) 4.03SCU", "CARGOI8J:INERT MATERIALS 2.65SCU",
+        "CARGOI4】:SILICON(RAW) 1.BB SCU", "CARG0I71:TUNGSTEN(0RE) 31.93CSCU",
+        "CARG0I91:ALUMINUM(ORE)2S.98 CSCU"]
+MOLE_AGAIN = ["PASSENGERIIJ:ARGO ATLS GEO IDECEASEDJ"] + [
+    r.replace("2.65SCU", "2.B5 SCU").replace("1.BB SCU", "1.BBSCU") for r in MOLE[1:]]
+MOLE_CARGO = [("Ouratite (Raw)", 9.79), ("Tin (Ore)", 4.03), ("Laranite (Raw)", 4.03), ("Inert Materials", 2.65),
+              ("Silicon (Raw)", 1.66), ("Tungsten (Ore)", 0.3193), ("Aluminum (Ore)", 0.2598)]
+
+
+def as_lines(rows):
+    return [OcrLine(r, 0, i * 40, 20) for i, r in enumerate(rows)]
+
+
+@pytest.mark.parametrize("rows", [MOLE, MOLE_AGAIN])
+def test_long_ore_list(rows):
+    from sc_overlay.manifest import is_vehicle, parse_people
+    from sc_overlay.matcher import cargo_numbers
+    assert [(d.name, round(d.scu, 4)) for d in MATCHER.parse(as_lines(rows))] == MOLE_CARGO
+    assert cargo_numbers(rows) == {1, 2, 4, 5, 7, 8, 9}
+    vehicle, = parse_people(rows)
+    assert vehicle.endswith(" GEO (DECEASED)") and is_vehicle(vehicle)
+    assert not is_vehicle("LENNARD FRANCISCO")
+
+
+def test_scrolled_list_is_put_together():
+    cargo = scanner_module.CargoList()
+
+    def show(*rows):
+        found = [Detection(name, scu, 100) for _, name, scu in rows]
+        cargo.update(found, {n for n, _, _ in rows})
+        return [(d.name, d.scu) for d in cargo.rows()], cargo.hidden
+
+    top, bottom = [(1, "Gold", 1), (4, "Tin", 2)], [(4, "Tin", 2), (2, "Iron", 3), (3, "Waste", 4)]
+    show(*top)
+    assert show(*top) == ([("Gold", 1), ("Tin", 2)], 2)
+    assert show(*bottom) == ([("Gold", 1), ("Tin", 2), ("Iron", 3), ("Waste", 4)], 0)
+    assert show((1, "Neon", 5)) == ([("Neon", 5)], 0)               # another ship
+    show((1, "Neon", 5)), show((1, "Neon", 5))
+    assert show((1, "Neon", 6)) == ([("Neon", 5)], 0)               # one odd reading
+
+
+def test_old_prices_are_marked():
+    import time
+    day = 24 * 3600
+    assert prices.SellOffer(1, "A", "", time.time() - 220 * day).age == "price 7 months old"
+    assert prices.SellOffer(1, "A", "", time.time() - 20 * day).age == ""
+    assert prices.SellOffer(1, "A").age == ""
+
+
+def test_a_find_stays_up():
+    from sc_overlay.manifest import Report, ShipInfo
+    keeper = scanner_module.FindKeeper(15)
+    gold, waste = Detection("Gold", 5, 100), Detection("Waste", 1, 100)
+    raft, arrow = ShipInfo("ARGO RAFT", owner="A"), ShipInfo("ANVIL ARROW", owner="B")
+    blank = Report(note="No cargo recognised yet")
+
+    def show(now, live, scanned=False):
+        shown = keeper.update(live, scanned, now)
+        return [d.name for d in shown.cargo], shown.ship and shown.ship.name, shown.status
+
+    assert show(0, blank) == ([], None, "")
+    assert show(1, Report([gold], ship=raft)) == (["Gold"], "ARGO RAFT", "")
+    # Turning away: it stays for as long as it takes.
+    assert show(5, blank) == (["Gold"], "ARGO RAFT", "Kept from your last scan")
+    assert show(500, blank)[0] == ["Gold"]
+    # A random empty object, for a few seconds, twice.
+    for start in (600, 620):
+        for t in range(10):
+            assert show(start + t, blank, True) == (["Gold"], "ARGO RAFT", "Latest scan: no cargo listed")
+        assert show(start + 14, blank)[0] == ["Gold"]
+    # Back on the same ship, on its INFO tab.
+    assert show(700, Report(ship=raft)) == (["Gold"], "ARGO RAFT", "")
+    # Another ship on INFO replaces it, but only after 15 seconds.
+    assert show(800, Report(ship=arrow)) == (["Gold"], "ARGO RAFT", "New target: ANVIL ARROW")
+    assert show(814, Report(ship=arrow))[0] == ["Gold"]
+    assert show(815, Report(ship=arrow)) == ([], "ANVIL ARROW", "")
+    # Other cargo shows at once, and without the previous ship's name.
+    show(900, Report([gold], ship=raft))
+    assert show(901, Report([waste])) == (["Waste"], None, "")
+    # An empty ship that stays scanned for 15 seconds replaces it too.
+    assert show(910, blank, True)[0] == ["Waste"]
+    assert show(925, blank, True)[0] == []
+
+
+def test_no_idle_switch_off_while_showing_a_find(monkeypatch):
+    clock, text, events, sent = [100.0], [CARGO], [], []
+    monkeypatch.setattr(scanner_module.time, "monotonic", lambda: clock[0])
+    s = scanner_module.Scanner(Config(), MATCHER, lambda _, r: sent.append(r), lambda e: None,
+                               lambda t: None, lambda _, on: events.append(on))
+    s._ocr = type("Ocr", (), {"read": lambda _, im: []})()
+    s._grab = lambda _: mfd(text[0])
+    s._read = lambda _: (None, as_lines(text[0]))
+    s.set_active(True)
+    s._start_session()
+    for rows, seconds in ((CARGO, 5), ([], 400)):
+        text[0] = rows
+        for _ in range(int(seconds / 0.5)):
+            s._scan(None, s._session)
+            clock[0] += 0.5
+    assert events == [] and len(sent[-1].cargo) == 3
+    assert sent[-1].status == "Kept from your last scan"
+    # Nothing went missing on the way, not even for a moment.
+    assert all(len(r.cargo) == 3 for r in sent)

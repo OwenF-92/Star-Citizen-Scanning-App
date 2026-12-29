@@ -17,6 +17,7 @@ log = logging.getLogger(__name__)
 
 _TIMEOUT = (10, 60)
 _KEEP_LOCATIONS = 3
+_CACHE_VERSION = 2
 _TERMINALS_MAX_AGE_S = 24 * 3600
 _TERMINAL_FIELDS = ("id", "name", "star_system_name", "is_available_live")
 
@@ -26,10 +27,19 @@ class SellOffer:
     price: float        # aUEC per SCU
     terminal: str
     system: str = ""
+    reported: float = 0.0   # when a player last reported it
 
     @property
     def location(self) -> str:
-        return f"{self.terminal} ({self.system})" if self.system else self.terminal
+        if self.system and self.system not in self.terminal:
+            return f"{self.terminal} ({self.system})"
+        return self.terminal
+
+    @property
+    def age(self) -> str:
+        """A warning for old prices, or nothing."""
+        months = (time.time() - self.reported) / (30.4 * 24 * 3600) if self.reported else 0
+        return f"price {months:.0f} months old" if months >= 2 else ""
 
 
 @dataclass(frozen=True)
@@ -89,7 +99,9 @@ def load_cache(path: Path = CACHE_PATH) -> PriceBook:
                                  tuple(SellOffer(**o) for o in c["offers"]))
             for c in raw["commodities"]
         }
-        return PriceBook(commodities, float(raw["fetched_at"]))
+        # Caches from before raw ore prices still work, but are replaced at once.
+        current = raw.get("version") == _CACHE_VERSION
+        return PriceBook(commodities, float(raw["fetched_at"]) if current else 1.0)
     except FileNotFoundError:
         pass
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -98,7 +110,7 @@ def load_cache(path: Path = CACHE_PATH) -> PriceBook:
 
 
 def save_cache(book: PriceBook, path: Path = CACHE_PATH) -> None:
-    write_json(path, {"fetched_at": book.fetched_at,
+    write_json(path, {"version": _CACHE_VERSION, "fetched_at": book.fetched_at,
                       "commodities": [asdict(c) for c in book.commodities.values()]})
 
 
@@ -121,10 +133,11 @@ def fetch(base_urls: list[str], star_systems: list[str] | None = None,
 
 def _fetch_from(base: str, star_systems: list[str] | None, terminals_path: Path) -> PriceBook:
     saved, fresh = _load_terminals(terminals_path)
-    with ThreadPoolExecutor(max_workers=3) as pool:     # all requests at the same time
+    with ThreadPoolExecutor(max_workers=4) as pool:     # all requests at the same time
         # commodities_prices needs a filter per call; the _all version returns
         # every commodity at every terminal in one request.
         prices = pool.submit(_get, base, "commodities_prices_all")
+        raw = pool.submit(_get, base, "commodities_raw_prices_all")     # ore, unrefined
         commodities = pool.submit(_get, base, "commodities")
         terminals = None if fresh else pool.submit(_get, base, "terminals")
 
@@ -136,7 +149,12 @@ def _fetch_from(base: str, star_systems: list[str] | None, terminals_path: Path)
             if star_systems and not saved:
                 raise ValueError(f"no terminal details for the star_systems filter: {exc}")
             log.warning("Terminal details not updated: %s", exc)
-    return build_book(prices.result(), commodities.result(), saved, star_systems)
+    rows = prices.result()
+    try:
+        rows = rows + raw.result()
+    except (requests.RequestException, ValueError) as exc:
+        log.warning("No raw ore prices: %s", exc)
+    return build_book(rows, commodities.result(), saved, star_systems)
 
 
 def _load_terminals(path: Path) -> tuple[list[dict], bool]:
@@ -188,7 +206,8 @@ def build_book(prices: list[dict], commodities: list[dict], terminals: list[dict
         old = by_terminal.get(terminal)
         # Scanned cargo has no visible quality, so ungraded prices come first.
         if old is None or (graded, -price) < (old[0], -old[1].price):
-            by_terminal[terminal] = (graded, SellOffer(price, terminal, system))
+            by_terminal[terminal] = (graded, SellOffer(
+                price, terminal, system, float(row.get("date_modified") or 0)))
 
     book = {}
     for name, by_terminal in offers.items():

@@ -5,7 +5,7 @@ from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from .manifest import Report, ShipInfo, short_number
+from .manifest import Report, ShipInfo, is_vehicle, short_number
 from .prices import HighValueRule, PriceBook, SellOffer
 from .skull import skull_pixmap
 
@@ -101,7 +101,7 @@ class Overlay(QWidget):
             self._add_ship(report.ship)
         if report.people:
             self._add_people(report.people)
-        if not detections and report.note != " ":
+        if not detections and report.note != " " and not report.status:
             self._add_result(self._label(report.note or "No cargo recognised yet", _DIM, 12))
         total, incomplete = 0.0, False
         for det in detections:
@@ -114,20 +114,27 @@ class Overlay(QWidget):
             title = det.name + (f"  ·  {format_scu(det.scu)}" if det.scu is not None else "")
             high = self._high_value.matches(info, det.scu)
             colour = _GOLD if high else _RED if info.illegal else _TEXT
-            self._add_row(self._label(title, colour, 13, bold=True, wrap=True),
-                          self._label(_worth(best, det.scu), _GOLD if high else _GREEN, 13, bold=True),
+            if best:
+                right = self._label(_worth(best, det.scu), _GOLD if high else _GREEN, 13, bold=True)
+            else:
+                right = self._label("prices not loaded" if not prices.has_prices else
+                                    "no price" if det.score else "not a commodity", _DIM, 11)
+            self._add_row(self._label(title, colour, 13, bold=True, wrap=True), right,
                           illegal=info.illegal, blink=_GOLD_FILL if high else "")
-            if not best:
-                reason = ("Prices not loaded" if not prices.has_prices
-                          else "No sell price reported" if det.score else "Not sold as a commodity")
-                self._add_row(self._label(reason, _DIM, 11), None)
             for i, offer in enumerate(info.offers[:self._locations_shown]):
-                self._add_row(self._label(offer.location, _DIM, 11, wrap=True),
+                where = "  ·  ".join(filter(None, (offer.location, offer.age)))
+                self._add_row(self._label(where, _DIM, 11, wrap=True),
                               self._label(_worth(offer, det.scu), _DIM, 11) if i else None)
         if len(detections) > 1 and total:
-            label = "TOTAL VALUE (partial)" if incomplete else "TOTAL VALUE"
+            partial = incomplete or report.hidden > 0
+            label = "TOTAL VALUE (partial)" if partial else "TOTAL VALUE"
             self._add_row(self._label(label, _DIM, 11, bold=True),
                           self._label(f"{total:,.0f} aUEC", _GREEN, 14, bold=True))
+        if report.hidden > 0:
+            self._add_result(self._label(f"{report.hidden} more on the list: scroll the MFD down",
+                                         _AMBER, 11, bold=True, wrap=True))
+        if report.status:
+            self._add_result(self._label(report.status, _AMBER, 11, wrap=True))
         if self._blinking:
             self._paint_blink()
             if not self._blink_timer.isActive():
@@ -159,11 +166,16 @@ class Overlay(QWidget):
                 self._add_row(self._label(title, _DIM, 11, bold=True),
                               self._label(value, _TEXT, 12, bold=True))
 
-    def _add_people(self, people: tuple[str, ...]) -> None:
-        count = f"{len(people)} PASSENGER{'S' if len(people) > 1 else ''} ON BOARD"
-        self._add_result(self._label(count, _AMBER, 13, bold=True))
-        for name in people:
-            self._add_result(self._label(name, _TEXT, 12, wrap=True))
+    def _add_people(self, names: tuple[str, ...]) -> None:
+        vehicles = [name for name in names if is_vehicle(name)]
+        people = [name for name in names if name not in vehicles]
+        for title, group in (("PASSENGER", people), ("VEHICLE", vehicles)):
+            if group:
+                heading = f"{len(group)} {title}{'S' if len(group) > 1 else ''} ON BOARD"
+                self._add_result(self._label(heading, _AMBER, 13, bold=True))
+            for name in group:
+                dead = name.endswith("(DECEASED)")
+                self._add_result(self._label(name, _DIM if dead else _TEXT, 12, wrap=True))
 
     def _blink(self) -> None:
         self._blink_on = not self._blink_on
