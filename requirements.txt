@@ -1,0 +1,12 @@
+# Use 64-bit Python 3.10, 3.11 or 3.12.
+# rapidocr_onnxruntime 1.4.4 does not support Python 3.13+ (pip would silently
+# fall back to a much older release there).
+PyQt6>=6.6,<7
+mss>=10.2,<11
+pynput>=1.7.7,<2
+rapidocr_onnxruntime==1.4.4
+onnxruntime>=1.17
+opencv-python>=4.9
+numpy>=1.26,<3
+rapidfuzz>=3.6,<5
+requests>=2.31,<3
