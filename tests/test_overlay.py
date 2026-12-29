@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 
-from sc_overlay.manifest import Report, ShipInfo
+from sc_overlay.manifest import Report
 from sc_overlay.matcher import Detection
 from sc_overlay.overlay import Overlay
 from sc_overlay.prices import Commodity, PriceBook, SellOffer
@@ -96,27 +96,6 @@ def test_blink_runs_only_when_needed():
     overlay.set_scanning(False)
     assert not overlay._blink_timer.isActive()
     overlay._blink()
-
-
-def test_ship_and_passengers_are_shown():
-    from PyQt6.QtWidgets import QLabel
-    overlay = Overlay(10, 10, 0.8, True, 1)
-    overlay.set_scanning(True)
-    ship = ShipInfo("DRAKE CUTTER RAMBLER", "EXPEDITION", "", "SOMEONE", (1712, 5983, 5330), 89890)
-    overlay.set_results(Report([], ("A B", "C D"), ship, "No cargo listed"), PriceBook())
-    texts = [label.text() for label in overlay._results.findChildren(QLabel)]
-    for text in ("DRAKE CUTTER RAMBLER", "SOMEONE", "1.7K  ·  6.0K  ·  5.3K", "89.9K T",
-                 "2 PASSENGERS ON BOARD", "A B", "No cargo listed"):
-        assert text in texts
-
-
-def test_owner_flashes():
-    overlay = Overlay(10, 10, 0.8, True, 1)
-    overlay.set_scanning(True)
-    for owner, flashes in (("SOMEONE", 1), ("UNKNOWN", 0), ("", 0)):
-        overlay.set_results(Report(ship=ShipInfo("DRAKE CUTTER", owner=owner)), PriceBook())
-        assert len(overlay._blinking) == flashes
-        assert overlay._blink_timer.isActive() == bool(flashes)
 
 
 def test_small_and_unlisted_goods():

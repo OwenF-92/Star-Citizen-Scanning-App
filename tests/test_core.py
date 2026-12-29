@@ -366,15 +366,6 @@ INFO_ROWS = ["INFO PARTS CARGO", "DRAKE CUTTER RAMBLER", "EXPEDITION", "DRAKE CU
              "UNKNOWAN", "OWNER:PICKLERSWIFT", "SIGNATURE: 1712.4 W S963.0 4 5330.0", ". MASS: 89690.851"]
 
 
-def test_ship_info():
-    from sc_overlay.manifest import parse_ship, short_number
-    ship = parse_ship(INFO_ROWS)
-    assert (ship.name, ship.role, ship.owner) == ("DRAKE CUTTER RAMBLER", "EXPEDITION", "PICKLERSWIFT")
-    assert [short_number(n) for n in ship.signature] == ["1.7K", "6.0K", "5.3K"]
-    assert short_number(ship.mass) == "89.7K"
-    assert parse_ship(["CARGO[1]: DISTILLED SPIRITS 1.00 SCU"]) is None
-
-
 @pytest.mark.parametrize("row, name", [
     ("PASSENGERIII:LENNARD FRANCISCO", "LENNARD FRANCISCO"),
     ('PASSENGERI2I:KATASHI "HIGHBALL"REININGE', 'KATASHI "HIGHBALL" REININGE'),
@@ -386,25 +377,6 @@ def test_ship_info():
 def test_passengers(row, name):
     from sc_overlay.manifest import parse_people
     assert parse_people([row]) == ((name,) if name else ())
-
-
-def test_tabs_are_combined_but_ships_are_not():
-    s = scanner_module.Scanner(Config(), MATCHER, lambda *_: None, lambda e: None, lambda t: None)
-
-    def read(now, *rows):
-        s._understand([OcrLine(r, 0, i * 40, 20) for i, r in enumerate(rows)], now)
-        return (s._ship.owner if s._ship else None, s._people, [d.name for d in s._last_read])
-
-    listing = ("CARGO[1]: GOLD 1.00 SCU", "PASSENGER[1]: LENNARD FRANCISCO")
-    crew = ("LENNARD FRANCISCO",)
-    assert read(0, *INFO_ROWS) == ("PICKLERSWIFT", (), [])
-    assert read(5, *listing) == ("PICKLERSWIFT", crew, ["Gold"])
-    assert read(10, *INFO_ROWS) == ("PICKLERSWIFT", crew, ["Gold"])
-    assert read(12, "MISC FREELANCER DUR", "OWNER: SOMEONE_ELSE") == ("SOMEONE_ELSE", (), [])
-    assert read(14, *listing) == ("SOMEONE_ELSE", crew, ["Gold"])
-    assert read(16, "CARGO[1]: WASTE 1.00 SCU") == (None, (), ["Waste"])    # a different list
-    read(20, *INFO_ROWS)
-    assert read(60, "CARGO[1]: WASTE 1.00 SCU")[0] is None                  # too long ago
 
 
 def test_scanned_switches_on_and_reports_an_empty_ship(monkeypatch):
@@ -439,26 +411,6 @@ def test_progress_is_shown_while_scanning(monkeypatch):
     assert sent == ["Scanning… 30%", "Scanning… 88%"]
 
 
-def test_ship_vote():
-    from sc_overlay.manifest import ShipInfo, ShipVote
-    vote = ShipVote()
-    vote.add(ShipInfo("DRAKE CUTTER", owner="ELIZABETH2D20", signature=(1712, 4963), mass=89890), 2)
-    vote.add(ShipInfo("DRAKE CUTTER", owner="ELIZABETH2020", signature=(1712, 4963), mass=89890), 2)
-    assert vote.result().signature == () and not vote.complete     # the same still picture
-    vote.add(ShipInfo("DRAKE CUTTER", owner="ELIZABETH2020", signature=(1712, 5983, 5330)), 1.5)
-    assert vote.result().signature == (1712,)
-    vote.add(ShipInfo("DRAKE CUTTER", signature=(1712, 5963, 5320), mass=89690), 3)
-    assert vote.complete and vote.result().owner == "ELIZABETH2020"
-    assert [round(n, -2) for n in vote.result().signature] == [1700, 6000, 5300]
-
-
-@pytest.mark.parametrize("owner, expected", [("PICKLERSWIFT", True), ("", False),
-                                             ("UNKNOWN", False), ("UNKNOWAN", False), ("NONE", False)])
-def test_has_owner(owner, expected):
-    from sc_overlay.manifest import ShipInfo
-    assert ShipInfo("X", owner=owner).has_owner is expected
-
-
 @pytest.mark.parametrize("text, expected", [
     ("90°STRONG", True), ("90 STRONG ", True), (" sTrRonG ", True), ("8  MODERATE -", True),
     ("45° WEAK", True), ("WEAK", True), ("5°", True), ("9M0DERATE", True),
@@ -470,87 +422,37 @@ def test_scan_mode_words(text, expected):
     assert BannerDetector(lambda _: text).scan_mode(blank, blank, 1440) is expected
 
 
-def test_same_owner_read_differently_does_not_switch_on():
-    events = []
-    s = scanner_module.Scanner(Config(), MATCHER, lambda *_: None, lambda e: None, lambda t: None,
-                               lambda _, on: events.append(on))
-
-    def read(*rows):
-        s._understand([OcrLine(r, 0, i * 40, 20) for i, r in enumerate(rows)], 0)
-        s._auto_switch(1, scanner_module.time.monotonic())
-
-    s.set_active(True)
-    s._start_session()
-    read(*INFO_ROWS)
-    s.set_active(False)
-    read("ORAKE CUTTER RAMBLER", "OWNER: PICKLERSWFT")
-    assert events == []
-    read("MISC FREELANCER", "OWNER: SOMEONE_ELSE")
-    assert events == [True]
-
-
-def test_ship_without_an_owner_is_another_ship():
-    from sc_overlay.manifest import parse_ship
-    rows = ["DRAKE CUTTER RAMBLER", "EXPEDITION", "DRAKE CUTTER RAMBLER", "UNKNOWN",
-            "SIGNATURE: 1712.4 W 5983.0 5330.0", "MASS: 89890.85 T", "MODE:SCM MOO"]
-    ship, owned = parse_ship(rows), parse_ship(INFO_ROWS)
-    assert ship.no_owner and ship.mode == "SCM" and not owned.no_owner
-    assert not owned.same_ship(ship) and not ship.same_ship(owned)
-    assert not parse_ship(["OWNER: X", "MASS: 1.0"]).no_owner
-    assert not parse_ship(["MASS: 89890.85 T", "MODE: SCM MODE"]).no_owner   # scrolled down
-
-
 # What OCR really read from the MFD in the game
-REAL_INFO = [
-    (["KE CORSAIR", "EXPEOITION", "DRAKE CORSAIR", "UNKNOWN",
-      "SIGNATURE: CN/2/C DAYBREAK X2 2082,3", "MASS: 472038.94T", ": MODE: OUANTUM"],
-     dict(name="DRAKE CORSAIR", role="EXPEDITION", signature=(), mass=472038, mode="QUANTUM", no_owner=True)),
-    (["MEDIUM FREIGHT", "CRUSADER MERCURY", "STARRUNNER", "UNKNOWN",
-      "SIENATURE: H 17608.0 4 0.0 4 0.0", "MASS:724438.69T", "MODE: SCM MODE"],
-     dict(name="CRUSADER MERCURY STAR RUNNER", role="MEDIUM FREIGHT", signature=(17608,), mode="SCM")),
-    (["STEALTH FIGHTER", "ANVINLF7C-S HORNET", "HOST MK II", "UNKNOWN",
-      "SIGHATURE: W 5788.8 4$ 0.0 4> 0.0", "M46S:71199.10T", "MODE: SCM MODE"],
-     dict(name="ANVIL F7C-S HORNET GHOST MK II", role="STEALTH FIGHTER", signature=(5788,), mass=71199)),
-    (["LIGHT FIGHTER", "ANVINL ARROW", "UNKHOWN", "OWNER:ELIZABETH2020",
-      "SIGMATURE: CIR21 RATTLER MISSIE X6 4270,S", ":MASS: 34536.00 LT"],
-     dict(name="ANVIL ARROW", role="LIGHT FIGHTER", owner="ELIZABETH2020", signature=(), mass=34536)),
-    (["AURORA MK I CL", "LIGHT FREIGHT", "RSI AURDRA MKICL", "UNKNOWN", "SIGNATURE: 3150.0 5400.0", "MASS: 29000.0"],
-     dict(name="RSI AURORA MK I CL", role="LIGHT FREIGHT")),
-    (["OTM", "INFO PARTS CARGO", "MEDIUM FREIGHT", "CRUSADER MERCURY", "STAR RUNNER", "UNKNOWN", "MASS: 724438.69 T"],
-     dict(name="CRUSADER MERCURY STAR RUNNER", role="MEDIUM FREIGHT")),
-    (["SENTRY", "OVERSEER ORBITAL", "OWMER: SECURITY", "FACTION: SECURITY"],
-     dict(owner="SECURITY", is_turret=True)),
-    (["TURRET", "BROAD & RABIEE", "OVERSEER ORBITAL", "SENTRY", "SECURITY", "OWMER: SEURITY",
-      "FACTION: SECURITY", "SIGNATURE: 1516172.38 5291.6 1427.9"], dict(is_turret=True)),
-    (["LIGHT FIGHTER", "ANVIL ARROW", "UNKNOWN", "MASS: 34536.00"], dict(is_turret=False)),
-]
+REAL_TABS = [
+    (INFO_ROWS, "info"),
+    (["KE CORSAIR", "EXPEOITION", "UNKNOWN", "SIGNATURE: CN/2/C DAYBREAK X2 2082,3", ": MODE: OUANTUM"], "info"),
+    (["STARRUNNER", "UNKNOWN", "SIENATURE: H 17608.0 4 0.0", "MASS:724438.69T"], "info"),
+    (["STEALTH FIGHTER", "SIGHATURE: W 5788.8", "M46S:71199.10T"], "info"),
+    (["TURRET", "BROAD & RABIEE", "SENTRY", "SECURITY", "OWMER: SEURITY", "FACTION: SECURITY"], "turret"),
+    (["OVERSEER ORBITAL", "OWNER: SECURITY"], "turret"),
+    (["COOLER: MIL/3/A BLIZZARD", "SHELO:CN/2/D RPEL", "WEAPONGUN: MBA CANNON X2"], "parts"),
+    (["CARGO[1]: GOLD 1.00 SCU", "PASSENGER[1]: LENNARD FRANCISCO"], ""),
+    (["CARGOII: DISTILLED SPIRITS 1OO SCU"], ""), ([], ""),
+    ]
 
 
-@pytest.mark.parametrize("rows, expected", REAL_INFO)
-def test_real_info_tabs(rows, expected):
-    from sc_overlay.manifest import parse_ship
-    ship = parse_ship(rows)
-    assert {key: getattr(ship, key) for key in expected} == expected
+@pytest.mark.parametrize("rows, tab", REAL_TABS)
+def test_which_tab_is_open(rows, tab):
+    from sc_overlay.manifest import other_tab
+    assert other_tab(rows) == tab
 
 
-@pytest.mark.parametrize("text", ["UNKNOWN", "UNKNG", "UNKHOWN", "UNKNOAN", "UNIKNOWN"])
-def test_misread_unknown_is_not_a_faction(text):
-    from sc_overlay.manifest import parse_ship
-    assert parse_ship(["LIGHT FIGHTER", "ANVIL ARROW", text, "MASS: 34536.00"]).faction == ""
-
-
-def test_percentages_are_not_signatures():
-    from sc_overlay.manifest import parse_ship
-    ship = parse_ship(["ARGO RAFT", "MEDIUM FREIGHT", "ARGO RAFT", "UNKNOWN",
-                       "SIGNATURE: 100.00% H 24850.5 4 0.0", "MASS: 619872.00 T"])
-    assert (ship.name, ship.role, ship.signature) == ("ARGO RAFT", "MEDIUM FREIGHT", (24850,))
-
-
-def test_parts_tab():
-    from sc_overlay.manifest import is_parts_tab, parse_ship
-    rows = ["COOLER: MIL/3/A BLIZZARD", "SHELO:CN/2/D RPEL", "WEAPONGUN: MBA CANNON X2"]
-    assert is_parts_tab(rows) and parse_ship(rows) is None
-    assert not is_parts_tab(["CARGO[1]: GOLD 1.00 SCU"]) and not is_parts_tab(INFO_ROWS)
+@pytest.mark.parametrize("rows, note", [
+    (INFO_ROWS, scanner_module.SWITCH_TAB),
+    (["COOLER: MIL/3/A BLIZZARD"], scanner_module.SWITCH_TAB),
+    (["TURRET", "OWNER: SECURITY"], " "),
+])
+def test_other_tabs_only_give_a_message(rows, note):
+    s = scanner_module.Scanner(Config(), MATCHER, lambda *_: None, lambda e: None, lambda t: None)
+    s._understand(as_lines(["CARGO[1]: GOLD 1.00 SCU"]))
+    assert [d.name for d in s._last_read] == ["Gold"]
+    s._understand(as_lines(rows))
+    assert s._last_read == [] and s._explain_empty() == note
 
 
 @pytest.mark.parametrize("row", ["CARGO[1]: MEDGEL 3.00 MSCU", "CAR0011: MEDGEL 3.00 MSCU",
@@ -582,19 +484,6 @@ def test_panel_is_followed():
     assert still.shape == swayed.shape and np.abs(still.astype(int) - swayed).mean() < 2
     assert still[:, :, 2].max() < 200                       # the white button is gone
     assert find_screens(np.full((590, 830, 3), 100, np.uint8), 1440) == []
-
-
-def test_turrets_are_never_shown():
-    s = scanner_module.Scanner(Config(), MATCHER, lambda *_: None, lambda e: None, lambda t: None)
-
-    def read(*rows):
-        s._understand([OcrLine(r, 0, i * 40, 20) for i, r in enumerate(rows)], 0)
-
-    read(*INFO_ROWS)
-    assert s._ship
-    read("TURRET", "BROAD & RABIEE", "OVERSEER ORBITAL", "SENTRY", "SECURITY", "OWNER: SECURITY")
-    assert s._ship is None and not s._info_tab and s._last_read == []
-    assert s._explain_empty() == " "
 
 
 def test_reads_only_the_scanning_mfd(monkeypatch):
@@ -694,41 +583,6 @@ def test_old_prices_are_marked():
     assert prices.SellOffer(1, "A").age == ""
 
 
-def test_a_find_stays_up():
-    from sc_overlay.manifest import Report, ShipInfo
-    keeper = scanner_module.FindKeeper(15)
-    gold, waste = Detection("Gold", 5, 100), Detection("Waste", 1, 100)
-    raft, arrow = ShipInfo("ARGO RAFT", owner="A"), ShipInfo("ANVIL ARROW", owner="B")
-    blank = Report(note="No cargo recognised yet")
-
-    def show(now, live, scanned=False):
-        shown = keeper.update(live, scanned, now)
-        return [d.name for d in shown.cargo], shown.ship and shown.ship.name, shown.status
-
-    assert show(0, blank) == ([], None, "")
-    assert show(1, Report([gold], ship=raft)) == (["Gold"], "ARGO RAFT", "")
-    # Turning away: it stays for as long as it takes.
-    assert show(5, blank) == (["Gold"], "ARGO RAFT", "Kept from your last scan")
-    assert show(500, blank)[0] == ["Gold"]
-    # A random empty object, for a few seconds, twice.
-    for start in (600, 620):
-        for t in range(10):
-            assert show(start + t, blank, True) == (["Gold"], "ARGO RAFT", "Latest scan: no cargo listed")
-        assert show(start + 14, blank)[0] == ["Gold"]
-    # Back on the same ship, on its INFO tab.
-    assert show(700, Report(ship=raft)) == (["Gold"], "ARGO RAFT", "")
-    # Another ship on INFO replaces it, but only after 15 seconds.
-    assert show(800, Report(ship=arrow)) == (["Gold"], "ARGO RAFT", "New target: ANVIL ARROW")
-    assert show(814, Report(ship=arrow))[0] == ["Gold"]
-    assert show(815, Report(ship=arrow)) == ([], "ANVIL ARROW", "")
-    # Other cargo shows at once, and without the previous ship's name.
-    show(900, Report([gold], ship=raft))
-    assert show(901, Report([waste])) == (["Waste"], None, "")
-    # An empty ship that stays scanned for 15 seconds replaces it too.
-    assert show(910, blank, True)[0] == ["Waste"]
-    assert show(925, blank, True)[0] == []
-
-
 def test_no_idle_switch_off_while_showing_a_find(monkeypatch):
     clock, text, events, sent = [100.0], [CARGO], [], []
     monkeypatch.setattr(scanner_module.time, "monotonic", lambda: clock[0])
@@ -748,3 +602,33 @@ def test_no_idle_switch_off_while_showing_a_find(monkeypatch):
     assert sent[-1].status == "Kept from your last scan"
     # Nothing went missing on the way, not even for a moment.
     assert all(len(r.cargo) == 3 for r in sent)
+
+
+def test_a_find_stays_up():
+    from sc_overlay.manifest import Report
+    keeper = scanner_module.FindKeeper(15)
+    gold, waste = Detection("Gold", 5, 100), Detection("Waste", 1, 100)
+    blank, tab = Report(note="No cargo recognised yet"), Report(note=scanner_module.SWITCH_TAB)
+
+    def show(now, live, scanned=False):
+        shown = keeper.update(live, scanned, now)
+        return [d.name for d in shown.cargo], shown.status
+
+    assert show(0, blank) == ([], "")
+    assert show(1, Report([gold])) == (["Gold"], "")
+    # Turning away: it stays for as long as it takes.
+    assert show(5, blank) == (["Gold"], "Kept from your last scan")
+    assert show(500, blank)[0] == ["Gold"]
+    # A random empty object, for a few seconds, twice.
+    for start in (600, 620):
+        for t in range(10):
+            assert show(start + t, blank, True) == (["Gold"], "Latest scan: no cargo listed")
+        assert show(start + 14, blank)[0] == ["Gold"]
+    # INFO or PARTS: the find stays, with the message under it.
+    for now in (700, 800):
+        assert show(now, tab) == (["Gold"], scanner_module.SWITCH_TAB)
+    # Other cargo shows at once.
+    assert show(901, Report([waste])) == (["Waste"], "")
+    # An empty ship that stays scanned for 15 seconds replaces it.
+    assert show(910, blank, True)[0] == ["Waste"]
+    assert show(925, blank, True)[0] == []

@@ -5,7 +5,7 @@ from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from .manifest import Report, ShipInfo, is_vehicle, short_number
+from .manifest import Report, is_vehicle
 from .prices import HighValueRule, PriceBook, SellOffer
 from .skull import skull_pixmap
 
@@ -13,8 +13,7 @@ _SKULL_SIZE = 22
 _BLINK_MS = 500     # on for half a second, off for half a second
 _GOLD = "#ffd23f"
 _GOLD_FILL = "rgba(255, 210, 63, 95)"
-_OWNER_FILL = "rgba(79, 209, 232, 120)"     # cyan, to tell it from valuable cargo
-_TEXT, _DIM, _CYAN = "#e8f1f5", "#93a4af", "#4fd1e8"
+_TEXT, _DIM = "#e8f1f5", "#93a4af"
 _GREEN, _RED, _AMBER = "#58d68d", "#ff6b6b", "#ffc857"
 
 
@@ -29,7 +28,7 @@ class Overlay(QWidget):
 
     def __init__(self, x: int, y: int, opacity: float, show_when_off: bool,
                  locations_shown: int, high_value: HighValueRule = HighValueRule(),
-                 width: int = 515, font_scale: float = 1.6, blink_owner: bool = True) -> None:
+                 width: int = 515, font_scale: float = 1.6) -> None:
         # WindowTransparentForInput sets WS_EX_TRANSPARENT | WS_EX_LAYERED, so
         # clicks go to the game. WindowDoesNotAcceptFocus sets WS_EX_NOACTIVATE.
         super().__init__(None, Qt.WindowType.FramelessWindowHint
@@ -45,7 +44,6 @@ class Overlay(QWidget):
         self._show_when_off = show_when_off
         self._locations_shown = locations_shown
         self._high_value = high_value
-        self._blink_owner = blink_owner
         self._blinking: list[tuple[QWidget, str]] = []      # row and its colour
         self._blink_on = False
         self._blink_timer = QTimer(self)
@@ -97,8 +95,6 @@ class Overlay(QWidget):
     def set_results(self, report: Report, prices: PriceBook) -> None:
         self._clear_results()
         detections = report.cargo
-        if report.ship:
-            self._add_ship(report.ship)
         if report.people:
             self._add_people(report.people)
         if not detections and report.note != " " and not report.status:
@@ -142,29 +138,6 @@ class Overlay(QWidget):
         else:
             self._blink_timer.stop()
         self._refresh()
-
-    def _add_ship(self, ship: ShipInfo) -> None:
-        """The INFO tab: ship, owner, signature and mass."""
-        if ship.name:
-            self._add_result(self._label(ship.name, _CYAN, 14, bold=True, wrap=True))
-        if ship.role:
-            self._add_result(self._label(ship.role, _DIM, 11, wrap=True))
-        if ship.owner:
-            flash = ship.has_owner and self._blink_owner
-            self._add_row(self._label("OWNER", _TEXT if flash else _DIM, 12, bold=True),
-                          self._label(ship.owner, _TEXT, 14 if flash else 12, bold=True),
-                          blink=_OWNER_FILL if flash else "")
-        elif ship.no_owner:
-            self._add_row(self._label("OWNER", _DIM, 11, bold=True),
-                          self._label("none listed", _DIM, 12))
-        facts = (("FACTION", ship.faction),
-                 ("SIGNATURE", "  ·  ".join(short_number(n) for n in ship.signature if n)),
-                 ("MASS", f"{short_number(ship.mass)} T" if ship.mass else ""),
-                 ("MODE", ship.mode))
-        for title, value in facts:
-            if value:
-                self._add_row(self._label(title, _DIM, 11, bold=True),
-                              self._label(value, _TEXT, 12, bold=True))
 
     def _add_people(self, names: tuple[str, ...]) -> None:
         vehicles = [name for name in names if is_vehicle(name)]

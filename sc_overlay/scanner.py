@@ -18,7 +18,7 @@ from rapidfuzz import fuzz
 from .banner import DONE, BannerDetector, RisingEdge, banner_region, mode_regions, monitor_for
 from .change import ChangeDetector
 from .config import Config
-from .manifest import Report, ShipInfo, ShipVote, is_parts_tab, parse_people, parse_ship
+from .manifest import Report, other_tab, parse_people
 from .matcher import CommodityMatcher, Detection, cargo_numbers, group_rows
 from .ocr import OcrEngine, preprocess
 from .panel import VARIANTS, Screen, find_screens, search_area, whole_view
@@ -54,6 +54,9 @@ class ResultTracker:
             self._seen[det.name] = (det, now)
         self._seen = {k: v for k, v in self._seen.items() if now - v[1] <= self._hold_s}
         return [det for det, _ in self._seen.values()]
+
+
+SWITCH_TAB = "Switch to the CARGO tab to see cargo"
 
 
 class CargoList:
@@ -111,7 +114,7 @@ class FindKeeper:
     The MFD goes blank when you turn away, and the game also scans things with
     nothing on them. Neither may wipe a find. It is replaced by:
     - other cargo or passengers, at once;
-    - a target without any, once that has been in view for a while.
+    - an empty CARGO tab, once a finished scan has shown it for a while.
     """
 
     def __init__(self, wait_s: float) -> None:
@@ -125,20 +128,13 @@ class FindKeeper:
         return self._find is not None
 
     def update(self, live: Report, scanned: bool, now: float) -> Report:
-        """What to show, given what the MFD shows. scanned: the HUD says SCANNED."""
+        """What to show, given what the MFD shows. scanned: a finished scan found nothing."""
         if live.cargo or live.people:
-            if live.ship is None and self._find and self._same_list(live):
-                live = replace(live, ship=self._find.ship)
             self._find, self._other_since = live, None
             return live
         if self._find is None:
             return live
-
-        known = self._find.ship
-        other_ship = live.ship is not None and not (known and known.same_ship(live.ship))
-        if live.ship and not other_ship:
-            return replace(self._find, ship=live.ship, status="")   # its INFO tab
-        if other_ship or (scanned and live.ship is None):
+        if scanned:
             if self._other_since is None:
                 self._other_since = now
             self._other_seen_at = now
@@ -148,20 +144,13 @@ class FindKeeper:
         elif now - self._other_seen_at > 3:         # shorter gaps are misreads
             self._other_since = None
 
-        if other_ship:
-            status = f"New target: {live.ship.name or 'unknown'}"
-        elif live.note.startswith("Scanning"):
+        if live.note == SWITCH_TAB or live.note.startswith("Scanning"):
             status = live.note
         elif scanned:
             status = "Latest scan: no cargo listed"
         else:
             status = "Kept from your last scan"
         return replace(self._find, status=status)
-
-    def _same_list(self, live: Report) -> bool:
-        def names(report: Report) -> set[str]:
-            return {d.name for d in report.cargo} | set(report.people)
-        return bool(names(live) & names(self._find))
 
 
 class Scanner(threading.Thread):
@@ -379,16 +368,11 @@ class Scanner(threading.Thread):
         self._last_sent: Report | None = None
         self._people: tuple[str, ...] = ()
         self._cargo = CargoList()
-        self._ship: ShipInfo | None = None
-        self._vote = ShipVote()
-        self._extra_looks = 0
-        self._second_size = 3.0
-        self._ship_seen_at = self._list_seen_at = float("-inf")
         self._unsettled = False
         self._cargo_seen_at = time.monotonic()
         self._known: set[str] = set()       # cargo already on the MFD
         self._empty_reads = 0
-        self._info_tab = self._parts_tab = self._turret = False
+        self._tab = ""                      # "info", "parts" or "turret" instead of CARGO
 
     def _scan(self, screen, session: int) -> None:
         """Look at the MFD, but run OCR only when there is a reason to."""
@@ -404,7 +388,7 @@ class Scanner(threading.Thread):
         if age >= shortest and (self._unsettled or age >= longest
                                 or self._changes.changed(detail)):
             _, lines = self._read(frame)
-            self._understand(lines, now, lambda size: self._ocr.read(preprocess(frame, size)))
+            self._understand(lines, lambda size: self._ocr.read(preprocess(frame, size)))
             self._last_read_at = now
             self._changes.accept(detail)
 
@@ -414,63 +398,27 @@ class Scanner(threading.Thread):
         self._unsettled = len(cargo) > len(self._last_read) or self._empty_reads == 1
         if self._empty_reads:
             cargo = []                      # gone from the MFD; the keeper remembers it whole
-        report = Report(cargo, () if self._empty_reads else self._people, self._ship, "" if cargo else self._explain_empty(),
+        report = Report(cargo, () if self._empty_reads else self._people,
+                        "" if cargo else self._explain_empty(),
                         self._cargo.hidden if cargo else 0)
         if self._active:
-            scanned = self._progress == DONE and not self._turret
+            scanned = self._progress == DONE and not self._tab
             report = self._keeper.update(report, scanned, now)
         if report != self._last_sent and self._active and session == self._session:
             self._last_sent = report
             self._on_results(session, report)
 
-    def _understand(self, lines, now: float, read_again: Callable = lambda size: []) -> None:
-        """Work out which MFD tab is open and update what it shows.
-
-        The tab that was open just before is kept for a while, so ship details
-        and cargo can be seen together.
-        """
+    def _understand(self, lines, read_again: Callable = lambda size: []) -> None:
+        """Read the CARGO tab, or note that another tab is open."""
         rows = group_rows(lines)
-        ship = parse_ship(rows)
-        if ship and ship.is_turret:         # not a target: show nothing for it
-            self._ship, self._info_tab, self._parts_tab = None, False, False
-            self._forget_list()
-            self._empty_reads, self._turret = 2, True
-            return
-        self._turret = False
-        self._info_tab, self._parts_tab = ship is not None, False
-        keep = self._config.keep_other_tab_s
-        if ship:
-            if not (self._ship and self._ship.same_ship(ship)):
-                self._vote, self._extra_looks = ShipVote(), 0
-                if self._ship:
-                    self._forget_list()     # another ship: its cargo is not known yet
-            self._vote.add(ship, self._config.upscale)
-            if self._active and not self._vote.complete and self._extra_looks < 4:
-                self._extra_looks += 1      # look again, at another size
-                self._second_size = 3.0 if self._second_size == 1.5 else 1.5
-                self._vote.add(parse_ship(group_rows(read_again(self._second_size))),
-                               self._second_size)
-            self._ship, self._ship_seen_at = self._vote.result(), now
-            if now - self._list_seen_at > keep:
-                self._forget_list()
-            self._empty_reads = 0
-            return
-
-        self._parts_tab = is_parts_tab(rows)
-        if self._parts_tab:                 # says nothing about cargo: keep what we have
-            self._empty_reads = 0
-            if now - self._ship_seen_at > keep:
-                self._ship = None
-            if now - self._list_seen_at > keep:
-                self._forget_list()
+        self._tab = other_tab(rows)
+        if self._tab:
+            self._forget_list()             # the next list may be another ship's
+            self._empty_reads = 2
             return
 
         cargo, people = self.matcher.parse(lines), parse_people(rows)
         self._empty_reads = 0 if cargo or people else self._empty_reads + 1
-        before = {d.name for d in self._last_read} | set(self._people)
-        after = {d.name for d in cargo} | set(people)
-        if now - self._ship_seen_at > keep or (before and after and not before & after):
-            self._ship = None               # too old, or a different ship's list
         if cargo:
             new = self._cargo.is_new(cargo)
             self._cargo.update(cargo, cargo_numbers(rows))
@@ -483,8 +431,6 @@ class Scanner(threading.Thread):
         self._last_read = self._cargo.rows() if cargo else []
         if people or self._empty_reads != 1:    # one empty read may be a misread
             self._people = people
-        if after:
-            self._list_seen_at = now
 
     def _forget_list(self) -> None:
         self._last_read, self._people = [], ()
@@ -493,10 +439,10 @@ class Scanner(threading.Thread):
 
     def _explain_empty(self) -> str:
         """What to tell the player while there is no cargo to show."""
-        if self._turret:
+        if self._tab == "turret":
             return " "                      # nothing at all
-        if self._info_tab or self._parts_tab:
-            return "Open the CARGO tab to see cargo"
+        if self._tab:
+            return SWITCH_TAB
         if self._progress is not None and self._progress < DONE:
             return f"Scanning… {self._progress}%"
         if self._blind:
@@ -556,10 +502,8 @@ class Scanner(threading.Thread):
     def _auto_switch(self, session: int, now: float) -> None:
         """Correct the on/off state from what the MFD actually shows."""
         shown = {det.name.upper() for det in self._last_read} | set(self._people)
-        if self._info_tab and self._ship:
-            shown.add(self._ship.owner or self._ship.name)
         if self._active:
-            if shown or self._parts_tab:
+            if shown:
                 self._known |= shown
                 self._cargo_seen_at = now
             elif self._empty_reads >= 2:
@@ -596,7 +540,7 @@ class Scanner(threading.Thread):
         report += [f"{d.name} | SCU: {d.scu} | score: {d.score:.0f}"
                    for d in self.matcher.parse(lines)]
         report += [f"Passenger: {name}" for name in parse_people(group_rows(lines))]
-        report += [str(parse_ship(group_rows(lines)))]
+        report += [f"Other tab: {other_tab(group_rows(lines)) or 'no'}"]
         (folder / f"{stamp}_text.txt").write_text("\n".join(report), encoding="utf-8")
         self._on_snapshot("Saved to the debug folder")
 

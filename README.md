@@ -1,8 +1,8 @@
 # Star Citizen cargo scan overlay
 
-Reads your Scanning MFD with screen capture and local OCR, then shows what a scanned ship is worth in a click-through overlay: its cargo with the best UEX sell price and location, its owner, and its passengers. It starts by itself when you enter scan mode.
+Reads your Scanning MFD with screen capture and local OCR, then shows what a scanned ship is worth in a click-through overlay: its cargo with the best UEX sell price and location, and any passengers. It starts by itself when you enter scan mode.
 
-![The overlay starts in scan mode, shows the ship and its owner, then the value of its cargo](docs/scan-demo.gif)
+![The overlay starts in scan mode, then shows the value of the ship's cargo](docs/scan-demo.gif)
 
 **High-value cargo blinks gold, and illegal cargo gets a skull and crossbones:**
 
@@ -12,7 +12,7 @@ Reads your Scanning MFD with screen capture and local OCR, then shows what a sca
 
 ![Overlay listing two passengers on board](docs/passengers.png)
 
-*These demos are put together from real game screenshots and the app's own overlay. The owner's name, and the cargo and prices in the blinking demo, are examples.*
+*These demos are put together from real game screenshots and the app's own overlay. The cargo and prices in the blinking demo are examples.*
 
 ## Before you use it
 
@@ -41,7 +41,7 @@ py -3.12 -m venv .venv
 
 1. Set Star Citizen to **Borderless Windowed**.
 2. Open the **SCANNING** page on one of your MFDs.
-3. Scan a ship. The overlay switches on by itself, and `V` turns it off.
+3. Keep that page on its **CARGO** tab and scan a ship. The overlay switches on by itself, and `V` turns it off.
 
 There is nothing to calibrate. The app reads two places only: the centre of the HUD, and the MFD that shows the SCANNING page. It finds that MFD by its colour and shape, with or without light amplification (LAMP), and follows it when the cockpit sways. It reads nothing while another window is in front of the game.
 
@@ -53,27 +53,22 @@ The scanner switches on by itself, even if you never press `V`. While the game i
 
 - **Scan mode:** the scan angle (`90°`) or the signal strength (`STRONG`, `MODERATE` or `WEAK`) beside the crosshair.
 - **A scan:** the percentage, or the word `SCANNED`, in the middle of the HUD.
-- **The MFD:** a different ship, cargo or passenger on the Scanning MFD. This works even when glare hides the HUD.
+- **The MFD:** different cargo or passengers on the Scanning MFD. This works even when glare hides the HUD.
 
 **A find stays up.** Once cargo or passengers are on the overlay, they stay there when the MFD goes blank or the game scans something empty. The bottom line then says so. They are replaced by:
 
 - other cargo or passengers, at once
-- another ship without any, after it has been in view for 15 seconds
+- a scanned ship with an empty CARGO tab, after 15 seconds in view
 - `V`, which clears the overlay
 
 With nothing to show, the scanner switches off after 2 minutes.
 
-What the overlay shows depends on the MFD tab:
+**CARGO tab only.** The overlay shows the cargo with its value, and any passengers by name. Vehicles in the hold are listed separately. If the list is longer than the screen, the overlay tells you to scroll the MFD down, and adds what you scroll past. Defence turrets are ignored.
 
-- **INFO**: ship, owner, signature, mass and flight mode. The owner flashes cyan. Signature and mass are rounded, and appear once two readings agree.
-- **CARGO**: the cargo with its value, and any passengers by name. Vehicles in the hold are listed separately. If the list is longer than the screen, the overlay tells you to scroll the MFD down, and adds what you scroll past.
-
-Defence turrets (marked TURRET, or owned by SECURITY) are ignored.
-
-When you switch tabs, the other tab's details stay for 30 seconds, so you can see both together. Until there is cargo to show, the overlay tells you why:
+Until there is cargo to show, the overlay tells you why:
 
 - `Scanning… 88%`: the scan is still running.
-- `Open the CARGO tab to see cargo`: the MFD is on its INFO tab.
+- `Switch to the CARGO tab to see cargo`: the MFD is on its INFO or PARTS tab.
 - `Scanned: no cargo listed`: the scan is done and the list is empty.
 
 ## Keys
@@ -110,7 +105,6 @@ Quit the app before editing.
 | `max_result_age_s` | Re-read this often even if nothing seems to change (5). Raise it to use less CPU on a steady picture |
 | `detect_scanned` | Start when the HUD shows a scan (true). Set this, `detect_scan_mode` and `watch_mfd` to `false` to use only `V` |
 | `banner_interval_s` | Seconds between those checks (0.5) |
-| `keep_other_tab_s` | How long details from the other MFD tab stay (30) |
 | `watch_mfd` | Start when something new shows up on the MFD (true) |
 | `watch_interval_s` | Shortest time between OCR reads while off (5) |
 | `detect_scan_mode` | Start when the angle or signal strength is shown (true) |
@@ -125,7 +119,6 @@ Quit the app before editing.
 | `star_systems` | Only show terminals in these systems, e.g. `["Stanton"]`. Refresh prices after changing it |
 | `high_value_per_scu` | Blink from this price per SCU (10000) |
 | `high_value_total` | Blink when one commodity is worth this much in total (100000) |
-| `blink_owner` | Flash the owner of a scanned ship (true) |
 | `always_blink` | Names that always blink, e.g. `["Elespo", "Waste"]` |
 | `locations_shown` | Sell locations per commodity, 1 to 3 |
 | `show_indicator_when_off` | `false` hides the box completely while the scanner is off |
@@ -160,12 +153,12 @@ OCR runs only when the text on the MFD changes, plus a safety re-read every 5 se
 | `sc_overlay/ocr.py` | Image clean-up and RapidOCR |
 | `sc_overlay/matcher.py` | Rows, amounts and fuzzy matching |
 | `sc_overlay/panel.py` | Follows the MFD on the screen |
-| `sc_overlay/manifest.py` | Ship details and passengers |
+| `sc_overlay/manifest.py` | Which MFD tab is open, and passengers |
 | `sc_overlay/prices.py` | UEX download and cache |
 | `sc_overlay/overlay.py` | HUD box |
 | `sc_overlay/skull.py` | Skull and crossbones icon for illegal cargo |
 | `sc_overlay/config.py` | Settings |
-| `ships.json` | Ship names, to correct small misreads |
+| `ships.json` | Vehicle names, to tell vehicles from passengers |
 | `commodities.json` | Local commodity names, topped up from UEX |
 
 Tests: `pip install pytest`, then `python -m pytest tests`.

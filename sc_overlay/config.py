@@ -42,7 +42,6 @@ class Config:
     idle_off_s: float = 120.0       # switch off after this long without any cargo
     watch_mfd: bool = True          # start when something new shows up on the MFD
     watch_interval_s: float = 5.0   # shortest time between OCR reads while off
-    keep_other_tab_s: float = 30.0  # keep showing the MFD tab you just left
     keep_cargo_s: float = 15.0      # an emptier target must stay this long to replace cargo
     hold_results_s: float = 4.0     # keep a row this long after OCR last saw it
     ocr_cpu_threads: int = 1
@@ -66,8 +65,6 @@ class Config:
     high_value_per_scu: float = 10_000
     high_value_total: float = 100_000
     always_blink: list = field(default_factory=list)  # e.g. ["Elespo", "Atlasium"]
-
-    blink_owner: bool = True        # flash the owner of a scanned ship
 
     # Overlay
     overlay_x: int = 15
@@ -129,7 +126,6 @@ class Config:
         number("banner_interval_s", 0.2, 10)
         number("idle_off_s", 10, 3600)
         number("watch_interval_s", 1, 600)
-        number("keep_other_tab_s", 0, 600)
         number("keep_cargo_s", 0, 3600)
         number("hold_results_s", 0, 60)
         number("ocr_cpu_threads", 1, 16, int)

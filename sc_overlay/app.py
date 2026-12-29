@@ -50,8 +50,7 @@ class App(QObject):
                                uex.HighValueRule(config.high_value_per_scu, config.high_value_total,
                                                  frozenset(str(n).casefold()
                                                            for n in config.always_blink)),
-                               config.overlay_width, config.overlay_font_scale,
-                               config.blink_owner)
+                               config.overlay_width, config.overlay_font_scale)
         self.overlay.moved.connect(self._save_overlay_position)
         self.calibrator = Calibrator()
         self.calibrator.finished.connect(self._calibrated)
